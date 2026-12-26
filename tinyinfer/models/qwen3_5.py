@@ -1,0 +1,310 @@
+"""Qwen3.5 dense text model (Qwen3.5-4B: 24 GatedDeltaNet + 8 full-attention layers)."""
+from __future__ import annotations
+
+from collections.abc import Iterable
+
+import tinyops
+import torch
+from torch import nn
+
+from ..cache.gdn_state_pool import GDNStatePool
+from ..cache.kv_pool import KVCachePool
+from ..config import ModelConfig
+from ..executor.forward_batch import ForwardBatch
+from ..layers.attention import Qwen3_5Attention
+from ..layers.linear import (
+    MergedColumnParallelLinear,
+    ParallelLMHead,
+    RowParallelLinear,
+    VocabParallelEmbedding,
+)
+from ..layers.linear_attn import Qwen3_5GatedDeltaNet
+from ..layers.norm import GemmaRMSNorm
+from ..layers.rotary import RotaryEmbedding
+from ..parallel.context import get_parallel
+from ..parallel.pp import PPProxyTensors, make_pp_layers
+from ..utils.weights import default_weight_loader
+from .base import BaseModel
+
+# (merged parameter name, checkpoint tensor name, shard id inside the merged weight)
+_STACKED_WEIGHT_MAPPING = (
+    ("qkv_proj", "q_proj", 0),
+    ("qkv_proj", "k_proj", 1),
+    ("qkv_proj", "v_proj", 2),
+    ("gate_up_proj", "gate_proj", 0),
+    ("gate_up_proj", "up_proj", 1),
+    ("in_proj_qkvz", "in_proj_qkv", 0),
+    ("in_proj_qkvz", "in_proj_z", 1),
+    ("in_proj_ba", "in_proj_b", 0),
+    ("in_proj_ba", "in_proj_a", 1),
+)
+
+
+def canonical_weight_name(name: str, tie_word_embeddings: bool) -> str | None:
+    """Map a checkpoint tensor name to a local parameter name (None = skip).
+
+    Qwen3.5-4B is a VL checkpoint: text weights live under
+    ``model.language_model.``; ``model.visual.*``, ``mtp.*`` and
+    ``rotary_emb.inv_freq`` are not part of the text model.
+    """
+    if name.startswith("mtp.") or "visual" in name or "rotary_emb.inv_freq" in name:
+        return None
+    if name.startswith("model.language_model."):
+        name = name[len("model.language_model."):]
+    elif name.startswith("language_model."):
+        name = name[len("language_model."):]
+    elif name.startswith("model."):
+        name = name[len("model."):]
+    if name.startswith("lm_head.") and tie_word_embeddings:
+        return None
+    return name
+
+
+class Qwen3_5MLP(nn.Module):
+    def __init__(self, config: ModelConfig, dtype: torch.dtype, device: torch.device) -> None:
+        super().__init__()
+        self.gate_up_proj = MergedColumnParallelLinear(
+            config.hidden_size,
+            [config.intermediate_size, config.intermediate_size],
+            dtype=dtype,
+            device=device,
+        )
+        self.down_proj = RowParallelLinear(
+            config.intermediate_size, config.hidden_size, dtype=dtype, device=device
+        )
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        gate_up = self.gate_up_proj(hidden_states)
+        activated = tinyops.gated_activation(gate_up, "silu")
+        return self.down_proj(activated)
+
+
+class Qwen3_5DecoderLayer(nn.Module):
+    def __init__(
+        self, config: ModelConfig, layer_id: int, dtype: torch.dtype, device: torch.device
+    ) -> None:
+        super().__init__()
+        self.layer_id = layer_id
+        self.layer_type = config.layer_types[layer_id]
+        if self.layer_type == "linear_attention":
+            self.linear_attn = Qwen3_5GatedDeltaNet(config, layer_id, dtype, device)
+        elif self.layer_type == "full_attention":
+            self.self_attn = Qwen3_5Attention(config, layer_id, dtype, device)
+        else:
+            raise ValueError(f"unknown layer type: {self.layer_type}")
+        self.mlp = Qwen3_5MLP(config, dtype, device)
+        self.input_layernorm = GemmaRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device
+        )
+        self.post_attention_layernorm = GemmaRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin: tuple[torch.Tensor, torch.Tensor],
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        if self.layer_type == "linear_attention":
+            hidden_states = self.linear_attn(hidden_states, forward_batch)
+        else:
+            hidden_states = self.self_attn(hidden_states, positions, cos_sin, forward_batch)
+        hidden_states = residual + hidden_states
+
+        residual = hidden_states
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        return residual + hidden_states
+
+
+class Qwen3_5ForCausalLM(BaseModel):
+    def __init__(
+        self,
+        config: ModelConfig,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device | None = None,
+    ) -> None:
+        super().__init__()
+        parallel = get_parallel()
+        self.config = config
+        self.dtype = dtype
+        self.tp_rank = parallel.tp_rank
+        self.tp_size = parallel.tp_size
+        self.pp_rank = parallel.pp_rank
+        self.pp_size = parallel.pp_size
+        if config.num_attention_heads % self.tp_size != 0:
+            raise ValueError(
+                f"num_attention_heads {config.num_attention_heads} not divisible by tp_size {self.tp_size}"
+            )
+        if config.num_key_value_heads % self.tp_size != 0:
+            raise NotImplementedError(
+                f"tp_size={self.tp_size} exceeds num_key_value_heads={config.num_key_value_heads}; "
+                "KV head replication is not supported yet"
+            )
+        if (
+            config.linear_num_key_heads % self.tp_size != 0
+            or config.linear_num_value_heads % self.tp_size != 0
+        ):
+            raise ValueError(
+                f"GDN heads ({config.linear_num_key_heads} key / "
+                f"{config.linear_num_value_heads} value) not divisible by tp_size {self.tp_size}"
+            )
+        device = torch.device(device) if device is not None else torch.device("cpu")
+        self.local_layer_ids = make_pp_layers(
+            config.num_hidden_layers, self.pp_size, self.pp_rank
+        )
+        self.full_attention_layer_ids = [
+            layer_id
+            for layer_id in self.local_layer_ids
+            if config.layer_types[layer_id] == "full_attention"
+        ]
+        self.linear_attention_layer_ids = [
+            layer_id
+            for layer_id in self.local_layer_ids
+            if config.layer_types[layer_id] == "linear_attention"
+        ]
+        self.num_kv_heads = config.num_key_value_heads // self.tp_size
+        if parallel.is_first_rank:
+            self.embed_tokens: VocabParallelEmbedding | None = VocabParallelEmbedding(
+                config.vocab_size, config.hidden_size, dtype=dtype, device=device
+            )
+        else:
+            self.embed_tokens = None
+        self.layers = nn.ModuleList(
+            [Qwen3_5DecoderLayer(config, i, dtype, device) for i in self.local_layer_ids]
+        )
+        if parallel.is_last_rank:
+            self.norm: GemmaRMSNorm | None = GemmaRMSNorm(
+                config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device
+            )
+            self.lm_head: ParallelLMHead | None = ParallelLMHead(
+                config.hidden_size, config.vocab_size, dtype=dtype, device=device
+            )
+            if config.tie_word_embeddings and self.pp_size == 1:
+                self.lm_head.weight = self.embed_tokens.weight
+        else:
+            self.norm = None
+            self.lm_head = None
+        self.rotary = RotaryEmbedding(
+            config.rotary_dim,
+            config.rope_theta,
+            config.max_position_embeddings,
+            device=device,
+        )
+        self.kv_pool: KVCachePool | None = None
+        self.gdn_pool: GDNStatePool | None = None
+
+    def bind_cache(self, kv_pool: KVCachePool, gdn_pool: GDNStatePool) -> None:
+        """Attach runtime KV / GDN state pools to the attention layers."""
+        self.kv_pool = kv_pool
+        self.gdn_pool = gdn_pool
+        for layer in self.layers:
+            if layer.layer_type == "full_attention":
+                layer.self_attn.kv_pool = kv_pool
+            else:
+                layer.linear_attn.state_pool = gdn_pool
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: torch.Tensor | None = None,
+        pp_proxy_tensors: PPProxyTensors | None = None,
+    ) -> torch.Tensor | PPProxyTensors:
+        """Run this pipeline stage's layers.
+
+        Returns hidden states ``(T, hidden_size)`` on the last PP stage and a
+        :class:`PPProxyTensors` holding ``hidden_states`` on earlier stages.
+        """
+        if pp_proxy_tensors is not None:
+            hidden_states = pp_proxy_tensors["hidden_states"]
+        elif input_embeds is not None:
+            hidden_states = input_embeds
+        elif self.embed_tokens is not None:
+            hidden_states = self.embed_tokens(input_ids)
+        else:
+            raise RuntimeError(
+                "first PP stage needs input_ids or input_embeds; other stages need pp_proxy_tensors"
+            )
+        cos_sin = self.rotary(positions)
+        for layer in self.layers:
+            hidden_states = layer(hidden_states, positions, cos_sin, forward_batch)
+        if self.pp_rank != self.pp_size - 1:
+            return PPProxyTensors({"hidden_states": hidden_states})
+        assert self.norm is not None
+        return self.norm(hidden_states)
+
+    def _load_param_weight(self, name: str, loaded_weight: torch.Tensor) -> bool:
+        """Route a tensor to the deepest module implementing ``load_weight``."""
+        parts = name.split(".")
+        for split in range(len(parts) - 1, 0, -1):
+            module_path = ".".join(parts[:split])
+            try:
+                module = self.get_submodule(module_path)
+            except AttributeError:
+                continue
+            if hasattr(module, "load_weight"):
+                module.load_weight(".".join(parts[split:]), loaded_weight)
+                return True
+        return False
+
+    @torch.no_grad()
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        params_dict = dict(self.named_parameters(remove_duplicate=False))
+        local_index = {layer_id: i for i, layer_id in enumerate(self.local_layer_ids)}
+        loaded: set[str] = set()
+        for raw_name, loaded_weight in weights:
+            name = canonical_weight_name(raw_name, self.config.tie_word_embeddings)
+            if name is None:
+                continue
+            if name.startswith("layers."):
+                parts = name.split(".")
+                layer_id = int(parts[1])
+                if layer_id not in local_index:
+                    continue
+                name = ".".join(["layers", str(local_index[layer_id]), *parts[2:]])
+            elif name.startswith("embed_tokens.") and self.embed_tokens is None:
+                # With tied embeddings on PP > 1, the last stage owns lm_head
+                # and loads the embedding table into it.
+                if (
+                    self.lm_head is not None
+                    and self.config.tie_word_embeddings
+                    and self.pp_size > 1
+                ):
+                    self.lm_head.load_weight("weight", loaded_weight)
+                    loaded.add("lm_head.weight")
+                continue
+            elif (
+                (name.startswith("norm.") and self.norm is None)
+                or (name.startswith("lm_head.") and self.lm_head is None)
+            ):
+                continue
+            for param_name, weight_name, shard_id in _STACKED_WEIGHT_MAPPING:
+                marker = f".{weight_name}."
+                if marker in name:
+                    name = name.replace(marker, f".{param_name}.")
+                    module_name = name.rsplit(".", 1)[0]
+                    self.get_submodule(module_name).load_shard(shard_id, loaded_weight)
+                    loaded.add(name)
+                    break
+            else:
+                if name not in params_dict:
+                    raise KeyError(f"unexpected checkpoint weight: {raw_name} -> {name}")
+                if not self._load_param_weight(name, loaded_weight):
+                    default_weight_loader(params_dict[name], loaded_weight)
+                loaded.add(name)
+
+        expected = set(params_dict)
+        if self.config.tie_word_embeddings and self.pp_size == 1:
+            expected.discard("lm_head.weight")
+        missing = expected - loaded
+        if missing:
+            raise RuntimeError(
+                f"missing {len(missing)} weights, e.g. {sorted(missing)[:8]}"
+            )
+        return loaded
