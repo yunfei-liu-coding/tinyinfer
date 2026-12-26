@@ -88,6 +88,7 @@ class Qwen3_5Attention(nn.Module):
         layer_id: int,
         dtype: torch.dtype,
         device: torch.device,
+        quantization: str | None = None,
     ) -> None:
         super().__init__()
         ctx = get_parallel()
@@ -119,8 +120,11 @@ class Qwen3_5Attention(nn.Module):
             [full_q_out_size, full_kv_size, full_kv_size],
             dtype=dtype,
             device=device,
+            quantization=quantization,
         )
-        self.o_proj = RowParallelLinear(full_q_size, config.hidden_size, dtype=dtype, device=device)
+        self.o_proj = RowParallelLinear(
+            full_q_size, config.hidden_size, dtype=dtype, device=device, quantization=quantization
+        )
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps, dtype=dtype, device=device)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps, dtype=dtype, device=device)
         self.attn_backend = PagedAttentionBackend(self.num_heads, self.num_kv_heads, self.head_dim)

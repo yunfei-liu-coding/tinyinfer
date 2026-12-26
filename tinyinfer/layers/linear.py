@@ -1,6 +1,10 @@
 """Linear and embedding layers backed by tinyops, with tensor-parallel sharding.
 
 Every layer degenerates to the plain replicated module when ``tp_size == 1``.
+With ``quantization="w8a8"`` a linear layer stores its weights as symmetric
+per-output-channel int8 (``weight_q`` / ``weight_scale``) after
+:meth:`LinearBase.quantize_weights` and quantizes activations per token before
+each ``tinyops.linear_w8a8`` call.
 """
 from __future__ import annotations
 
@@ -13,6 +17,8 @@ from torch import nn
 from ..parallel.comm import get_comm
 from ..parallel.context import get_parallel
 
+_SELF_BIAS = object()
+
 
 class LinearBase(nn.Module):
     """``y = x @ weight.T + bias`` with ``weight`` shaped ``(output_size, input_size)``."""
@@ -24,21 +30,121 @@ class LinearBase(nn.Module):
         bias: bool = False,
         dtype: torch.dtype | None = None,
         device: torch.device | None = None,
+        quantization: str | None = None,
     ) -> None:
         super().__init__()
         self.input_size = input_size
         self.output_size = output_size
+        self.quantization = quantization
         self.weight = nn.Parameter(torch.empty(output_size, input_size, dtype=dtype, device=device))
+        self._out_dtype = self.weight.dtype
+        self._device = self.weight.device
         if bias:
             self.bias = nn.Parameter(torch.empty(output_size, dtype=dtype, device=device))
         else:
             self.bias = None
+        self.register_buffer("weight_q", None, persistent=False)
+        self.register_buffer("weight_scale", None, persistent=False)
+
+    @property
+    def is_quantized(self) -> bool:
+        return self.weight_q is not None
+
+    def _init_quantized_buffers(self) -> None:
+        """Allocate int8 weight buffers for a pre-quantized checkpoint layer."""
+        if self.quantization != "w8a8":
+            raise RuntimeError(
+                "checkpoint contains int8 weights; build the model with quantization='w8a8'"
+            )
+        if self.is_quantized:
+            return
+        self.weight_q = torch.empty(
+            self.output_size, self.input_size, dtype=torch.int8, device=self._device
+        )
+        self.weight_scale = torch.empty(self.output_size, dtype=torch.float32, device=self._device)
+        self.weight = None
+
+    def _prepare_weight_tensor(self, loaded_weight: torch.Tensor) -> torch.Tensor:
+        """Return the destination tensor for a checkpoint ``weight`` (float or int8)."""
+        if loaded_weight.dtype == torch.int8:
+            self._init_quantized_buffers()
+            return self.weight_q
+        if self.is_quantized:
+            raise ValueError("cannot load a floating-point weight into a quantized layer")
+        return self.weight.data
+
+    def _prepare_scale_tensor(self) -> torch.Tensor:
+        self._init_quantized_buffers()
+        return self.weight_scale
+
+    @staticmethod
+    def _flatten_scale(loaded_scale: torch.Tensor, size: int) -> torch.Tensor:
+        """Compressed-tensors stores per-channel scales as ``(N,)`` or ``(N, 1)``."""
+        scale = loaded_scale.reshape(-1)
+        if scale.numel() != size:
+            raise ValueError(
+                f"weight_scale shape mismatch: {tuple(loaded_scale.shape)} vs ({size},)"
+            )
+        return scale
+
+    @torch.no_grad()
+    def quantize_weights(self) -> None:
+        """Convert ``weight`` to per-output-channel int8 (w8a8 mode) and free bf16."""
+        if self.quantization != "w8a8" or self.is_quantized:
+            return
+        if self.weight is None:
+            raise RuntimeError("quantize_weights() called before loading weights")
+        weight_q, weight_scale = tinyops.quantize_per_channel(self.weight.data.contiguous())
+        self.weight_q = weight_q
+        self.weight_scale = weight_scale
+        self.weight = None
+
+    def _apply_linear(
+        self, x: torch.Tensor, bias: torch.Tensor | None | object = _SELF_BIAS
+    ) -> torch.Tensor:
+        if bias is _SELF_BIAS:
+            bias = self.bias
+        if self.is_quantized:
+            x_q, x_scale = tinyops.quantize_per_token(x.contiguous())
+            return tinyops.linear_w8a8(
+                x_q, x_scale, self.weight_q, self.weight_scale, bias, out_dtype=x.dtype
+            )
+        return tinyops.linear(x.contiguous(), self.weight, bias)
+
+    def _apply_linear_quantized(
+        self,
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        bias: torch.Tensor | None | object = _SELF_BIAS,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """W8A8 GEMM on an already-quantized activation (fused MLP path)."""
+        if not self.is_quantized:
+            raise RuntimeError(f"{type(self).__name__} is not quantized")
+        if bias is _SELF_BIAS:
+            bias = self.bias
+        if out_dtype is None:
+            out_dtype = self._out_dtype
+        return tinyops.linear_w8a8(
+            x_q, x_scale, self.weight_q, self.weight_scale, bias, out_dtype=out_dtype
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return tinyops.linear(x.contiguous(), self.weight, self.bias)
+        return self._apply_linear(x)
 
     def load_weight(self, param_name: str, loaded_weight: torch.Tensor) -> None:
-        """Copy a replicated checkpoint tensor into ``weight`` / ``bias``."""
+        """Copy a replicated checkpoint tensor into ``weight`` / ``bias`` / ``weight_scale``."""
+        if param_name == "weight":
+            target = self._prepare_weight_tensor(loaded_weight)
+            if tuple(target.shape) != tuple(loaded_weight.shape):
+                raise ValueError(
+                    f"weight shape mismatch: {tuple(target.shape)} vs {tuple(loaded_weight.shape)}"
+                )
+            target.copy_(loaded_weight)
+            return
+        if param_name == "weight_scale":
+            self._prepare_scale_tensor().copy_(self._flatten_scale(loaded_weight, self.output_size))
+            return
         param = getattr(self, param_name, None)
         if param is None:
             raise KeyError(f"unknown parameter {param_name!r} for {type(self).__name__}")
@@ -64,6 +170,7 @@ class ColumnParallelLinear(LinearBase):
         gather_output: bool = False,
         dtype: torch.dtype | None = None,
         device: torch.device | None = None,
+        quantization: str | None = None,
     ) -> None:
         ctx = get_parallel()
         self.tp_rank = ctx.tp_rank
@@ -75,7 +182,14 @@ class ColumnParallelLinear(LinearBase):
             )
         self.output_size_per_partition = self.full_output_size // self.tp_size
         self.gather_output = gather_output
-        super().__init__(input_size, self.output_size_per_partition, bias=bias, dtype=dtype, device=device)
+        super().__init__(
+            input_size,
+            self.output_size_per_partition,
+            bias=bias,
+            dtype=dtype,
+            device=device,
+            quantization=quantization,
+        )
 
     def load_weight(self, param_name: str, loaded_weight: torch.Tensor) -> None:
         per = self.output_size_per_partition
@@ -84,7 +198,11 @@ class ColumnParallelLinear(LinearBase):
             expected = (self.full_output_size, self.input_size)
             if tuple(loaded_weight.shape) != expected:
                 raise ValueError(f"weight shape mismatch: {tuple(loaded_weight.shape)} vs {expected}")
-            self.weight.data.copy_(loaded_weight[start : start + per])
+            target = self._prepare_weight_tensor(loaded_weight)
+            target.copy_(loaded_weight[start : start + per])
+        elif param_name == "weight_scale":
+            scale = self._flatten_scale(loaded_weight, self.full_output_size)
+            self._prepare_scale_tensor().copy_(scale[start : start + per])
         elif param_name == "bias":
             if self.bias is None:
                 raise KeyError("bias is not defined")
@@ -97,7 +215,7 @@ class ColumnParallelLinear(LinearBase):
             raise KeyError(f"unknown parameter {param_name!r}")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = tinyops.linear(x.contiguous(), self.weight, self.bias)
+        out = self._apply_linear(x)
         if self.gather_output and self.tp_size > 1:
             out = get_comm().all_gather(out, dim=-1)
         return out
@@ -114,6 +232,7 @@ class RowParallelLinear(LinearBase):
         reduce_results: bool = True,
         dtype: torch.dtype | None = None,
         device: torch.device | None = None,
+        quantization: str | None = None,
     ) -> None:
         ctx = get_parallel()
         self.tp_rank = ctx.tp_rank
@@ -125,7 +244,14 @@ class RowParallelLinear(LinearBase):
             )
         self.input_size_per_partition = self.full_input_size // self.tp_size
         self.reduce_results = reduce_results
-        super().__init__(self.input_size_per_partition, output_size, bias=bias, dtype=dtype, device=device)
+        super().__init__(
+            self.input_size_per_partition,
+            output_size,
+            bias=bias,
+            dtype=dtype,
+            device=device,
+            quantization=quantization,
+        )
 
     def load_weight(self, param_name: str, loaded_weight: torch.Tensor) -> None:
         if param_name == "weight":
@@ -134,7 +260,10 @@ class RowParallelLinear(LinearBase):
                 raise ValueError(f"weight shape mismatch: {tuple(loaded_weight.shape)} vs {expected}")
             per = self.input_size_per_partition
             start = self.tp_rank * per
-            self.weight.data.copy_(loaded_weight[:, start : start + per])
+            target = self._prepare_weight_tensor(loaded_weight)
+            target.copy_(loaded_weight[:, start : start + per])
+        elif param_name == "weight_scale":
+            self._prepare_scale_tensor().copy_(self._flatten_scale(loaded_weight, self.output_size))
         elif param_name == "bias":
             if self.bias is None:
                 raise KeyError("bias is not defined")
@@ -149,7 +278,22 @@ class RowParallelLinear(LinearBase):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # The bias is added once after the reduction to avoid counting it per rank.
         local_bias = self.bias if self.tp_size == 1 else None
-        out = tinyops.linear(x.contiguous(), self.weight, local_bias)
+        out = self._apply_linear(x, local_bias)
+        if self.tp_size > 1 and self.reduce_results:
+            out = get_comm().all_reduce(out, op="sum")
+        if self.bias is not None and self.tp_size > 1:
+            out = out + self.bias
+        return out
+
+    def forward_quantized(
+        self,
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """W8A8 path for an already-quantized activation (fused SwiGLU MLP)."""
+        local_bias = self.bias if self.tp_size == 1 else None
+        out = self._apply_linear_quantized(x_q, x_scale, local_bias, out_dtype)
         if self.tp_size > 1 and self.reduce_results:
             out = get_comm().all_reduce(out, op="sum")
         if self.bias is not None and self.tp_size > 1:
@@ -173,6 +317,7 @@ class MergedColumnParallelLinear(LinearBase):
         gather_output: bool = False,
         dtype: torch.dtype | None = None,
         device: torch.device | None = None,
+        quantization: str | None = None,
     ) -> None:
         ctx = get_parallel()
         self.tp_rank = ctx.tp_rank
@@ -183,7 +328,14 @@ class MergedColumnParallelLinear(LinearBase):
             if size % self.tp_size != 0:
                 raise ValueError(f"shard size {size} not divisible by tp_size {self.tp_size}")
         self.output_sizes = tuple(size // self.tp_size for size in self.full_output_sizes)
-        super().__init__(input_size, sum(self.output_sizes), bias=bias, dtype=dtype, device=device)
+        super().__init__(
+            input_size,
+            sum(self.output_sizes),
+            bias=bias,
+            dtype=dtype,
+            device=device,
+            quantization=quantization,
+        )
 
     def shard_range(self, shard_id: int) -> tuple[int, int]:
         if shard_id < 0 or shard_id >= len(self.output_sizes):
@@ -203,7 +355,18 @@ class MergedColumnParallelLinear(LinearBase):
         per = full_size // self.tp_size
         start_full = self.tp_rank * per
         start, end = self.shard_range(shard_id)
-        self.weight.data[start:end].copy_(loaded_weight[start_full : start_full + per])
+        target = self._prepare_weight_tensor(loaded_weight)
+        target[start:end].copy_(loaded_weight[start_full : start_full + per])
+
+    def load_scale_shard(self, shard_id: int, loaded_scale: torch.Tensor) -> None:
+        if shard_id < 0 or shard_id >= len(self.full_output_sizes):
+            raise ValueError(f"shard_id {shard_id} out of range for {len(self.full_output_sizes)} shards")
+        full_size = self.full_output_sizes[shard_id]
+        scale = self._flatten_scale(loaded_scale, full_size)
+        per = full_size // self.tp_size
+        start_full = self.tp_rank * per
+        start, end = self.shard_range(shard_id)
+        self._prepare_scale_tensor()[start:end].copy_(scale[start_full : start_full + per])
 
     def load_weight(self, param_name: str, loaded_weight: torch.Tensor) -> None:
         if param_name != "bias":
@@ -222,10 +385,38 @@ class MergedColumnParallelLinear(LinearBase):
             offset += full_size
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = tinyops.linear(x.contiguous(), self.weight, self.bias)
+        out = self._apply_linear(x)
         if self.gather_output and self.tp_size > 1:
             out = get_comm().all_gather(out, dim=-1)
         return out
+
+    def forward_two_shards(
+        self, x: torch.Tensor, out_dtype: torch.dtype | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """W8A8 path: quantize the input once and run one int8 GEMM per shard."""
+        if not self.is_quantized:
+            raise RuntimeError(f"{type(self).__name__} is not quantized")
+        if len(self.output_sizes) != 2:
+            raise ValueError("forward_two_shards() needs exactly two output shards")
+        if self.gather_output and self.tp_size > 1:
+            raise NotImplementedError("forward_two_shards() does not support gather_output with TP")
+        x_q, x_scale = tinyops.quantize_per_token(x.contiguous())
+        dtype = out_dtype if out_dtype is not None else self._out_dtype
+        outputs: list[torch.Tensor] = []
+        for shard_id in range(2):
+            start, end = self.shard_range(shard_id)
+            bias = None if self.bias is None else self.bias[start:end]
+            outputs.append(
+                tinyops.linear_w8a8(
+                    x_q,
+                    x_scale,
+                    self.weight_q[start:end],
+                    self.weight_scale[start:end],
+                    bias,
+                    out_dtype=dtype,
+                )
+            )
+        return outputs[0], outputs[1]
 
 
 class Embedding(nn.Module):
@@ -308,6 +499,7 @@ class ParallelLMHead(ColumnParallelLinear):
         vocab_size: int,
         dtype: torch.dtype | None = None,
         device: torch.device | None = None,
+        quantization: str | None = None,
     ) -> None:
         super().__init__(
             hidden_size,
@@ -316,4 +508,5 @@ class ParallelLMHead(ColumnParallelLinear):
             gather_output=True,
             dtype=dtype,
             device=device,
+            quantization=quantization,
         )

@@ -139,6 +139,7 @@ class ServerArgs:
     model_path: str = ""
     device: str = "cuda:0"
     dtype: str = "bfloat16"
+    quantization: str | None = None
     host: str = "127.0.0.1"
     port: int = 8000
     max_running_reqs: int = 8

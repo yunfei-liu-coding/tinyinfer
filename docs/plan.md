@@ -16,7 +16,7 @@
 
 - radix / 前缀缓存、KV 块共享
 - 视觉编码器（Qwen3.5-4B 的权重是 VL checkpoint，只加载文本部分）
-- MTP / 投机解码、量化、LoRA、embedding 接口
+- MTP / 投机解码、LoRA、embedding 接口（量化只做 M6 的 W8A8 int8，不做其他量化方案）
 - chunked prefill（v1 要求 prompt 一次放下；后续通过 tinyops 新增 paged prefill 算子补）
 - CUDA Graph（后续可选优化；tinyops 算子均兼容）
 - 多机、DP attention、PD 分离
@@ -199,6 +199,7 @@ tinyinfer/
 | M3 | FastAPI 服务、tokenizer/chat template、SSE 流式、stop 处理 | `/v1/chat/completions` 流式与非流式端到端输出正确 |
 | M4 | `parallel/` 接口层：ParallelContext、CommBackend(gloo)、分片线性/词表层、PPProxyTensors | tp=pp=1 下全量测试通过；接口可被后续多卡实现复用 |
 | M5 | pi0.5 VLA：orbax 权重转换、SigLIP + 双专家 Gemma + adaRMS + flow matching、预处理、RUABench pi05 HTTP 服务 | 与 openpi JAX 参考在同一观测 + 固定噪声下 actions 最大误差 < 0.01；服务端协议测试通过 |
+| M6 | Qwen3.5-4B W8A8 int8 量化：权重 per-channel int8 + 激活 per-token 动态 int8，`--quantization w8a8` 开关 | 量化后权重显存下降 > 30%；与 bf16 同前缀 logits 余弦 ≥ 0.97、贪心首 token 一致；测试全量通过 |
 
 ## 11. 数值与正确性注意点
 
@@ -259,3 +260,73 @@ tinyinfer/
 - 预处理：tokenizer / state 归一化 / resize 与 openpi 输出逐位一致；
 - 单次推理（5070 Ti，10 步）约 125 ms，权重加载约 3.4 s；
 - 测试：`tests/test_pi05.py` 8 项（含真实权重对照与 HTTP 端到端），全量 27 项通过。
+
+## 13. W8A8 int8 量化支持（M6）
+
+开关：`load_model(..., quantization="w8a8")` / `ServerArgs.quantization` / `examples/run_server.py --quantization w8a8`。
+加载流程先按原 dtype 流式加载 bf16 权重，再调用模型 `quantize_weights()` 就地量化并释放原权重。
+
+### 13.1 方案与 tinyops 映射
+
+| 环节 | 计算 | 算子 |
+|---|---|---|
+| 权重量化 | 2-D 权重按输出通道对称 int8：`scale = max_abs(w_row) / 127`，`q = round_half_even(w / scale)` | `tinyops.quantize_per_channel` |
+| 激活量化 | 每个 token 行按 `max_abs / 127` 动态量化 | `tinyops.quantize_per_token` |
+| 线性层 | `y = (x_q @ w_q^T) * (x_scale * w_scale) + bias`，输出回原 dtype（bf16） | `tinyops.linear_w8a8`（K/N 为 16 倍数走 CUTLASS int8 Tensor Core，否则回退朴素 kernel） |
+| 融合 SwiGLU + 量化 | `silu(gate) * up` 后直接 per-token 量化，喂给 `down_proj` | `tinyops.silu_and_mul_quant` |
+
+接入范围：
+
+- 所有 `LinearBase` 子类：full attention 的 `qkv_proj` / `o_proj`，GDN 的 `in_proj_qkvz` / `in_proj_ba` / `out_proj`，
+  MLP 的 `gate_up_proj` / `down_proj`，以及 `lm_head`（153 个线性层）；
+- embedding、GDN 的 `conv1d` / `A_log` / `dt_bias` / norm 保持 bf16；tied 模型里 `embed_tokens` 保持 bf16，
+  `lm_head` 量化成独立的 int8 副本（权重显存 7.83 GiB → 5.11 GiB）；
+- MLP 融合路径：`MergedColumnParallelLinear.forward_two_shards`（输入只量化一次，两个 row-slice int8 GEMM）
+  → `silu_and_mul_quant` → `RowParallelLinear.forward_quantized`；
+- 未量化模型路径完全不变（`quantization=None` 时不注册/不使用量化 buffer）。
+
+### 13.2 验证结果（真实 Qwen3.5-4B，3080 Ti 12GB）
+
+- 权重显存 7.83 GiB → 5.11 GiB，量化加载约 3.8 s；
+- 同一 prompt 下 teacher-forced 16 步 logits 对比：最大差 2.50、平均 0.256、最小余弦 0.9736；
+  top-1 一致 14/16，贪心首 token 一致，生成文本仍连贯；
+- 误差主要来自 GDN 层的线性投影（24 层递推状态放大）；若只把 GDN 线性层留 bf16，同前缀最小余弦 0.984、
+  top-1 一致 15–16/16，但为保持标准 W8A8 语义默认全部量化；
+- decode 中位约 14.1 ms/tok（bf16 约 15.1 ms/tok）：M=1 走 int8 Small tile GEMM，收益主要来自显存而非速度；
+- 合成 tiny 模型（fp32）：logits 最大差 0.0032、余弦 0.999965、贪心 8/8 一致；融合 MLP 与显式路径误差 < 1e-4；
+- 测试：`tests/test_quantization.py` 4 项（非法 quantization 报错、融合 MLP 等价、合成模型对照、真实权重对照），
+  全量 31 项通过。
+
+### 13.3 预量化 checkpoint 加载
+
+`load_model` 会读取 `config.json` 的 `quantization_config`：compressed-tensors `int-quantized`
+（对称 per-channel int8 权重 + 动态 per-token int8 激活，即 `weight` int8 + `weight_scale` fp32）会自动
+按 `quantization="w8a8"` 加载，无需先加载 bf16 再量化：
+
+- `LinearBase._init_quantized_buffers()` 在遇到 int8 权重时分配 `weight_q` / `weight_scale` 并释放 bf16 权重；
+  `_prepare_weight_tensor` / `_prepare_scale_tensor` 区分 float / int8 目标缓冲；
+- `ColumnParallelLinear`（按行切 weight 与 scale）、`RowParallelLinear`（weight 按列切、scale 复制）、
+  `MergedColumnParallelLinear`（`load_shard` / `load_scale_shard`）、`_GDNInputProjection`（q/k/v/z 按头切分）
+  都支持 int8 分片与 scale 分片；`weight_scale` 允许 `(N,)` 或 `(N, 1)`；
+- qkv / gate_up / in_proj_qkvz / in_proj_ba 的 int8 分片与 scale 分片分别合并到对应 buffer；
+- 混合 checkpoint（如只量化 MLP / full attention）：未量化线性层照常加载 float 权重，随后由
+  `quantize_weights()` 补量化（`is_quantized` 的层自动跳过）；
+- 校验：int8 权重缺少 `weight_scale` 报错；float 模型（`quantization=None`）直接加载 int8 checkpoint 时报错并提示
+  `quantization='w8a8'`。
+
+实测（ModelScope `hygon/Qwen3.5-4B-Channel-INT8-w8a8`，2 分片共 5.37 GB，下载到 `D:\models\Qwen3.5-4B-W8A8`）：
+
+- 张量与 bf16 checkpoint 同名（`model.language_model.*`），256 个线性层为 int8 `weight` + fp32 `weight_scale`
+  （shape `(N, 1)`），`lm_head` / `embed_tokens` / `norm` / `conv1d` / `visual` 保持浮点；`load_model` 自动识别，
+  `run_server.py` 无需 `--quantization`；
+- 与 `tinyops.quantize_per_channel(bf16 权重)` 逐元素对比：约 92–93% 的 int8 值完全一致，其余差 1 LSB，
+  scale 最大差 < 1e-5（同一 per-channel 对称 int8 方案，仅舍入细节不同）；
+- 加载 2.9 s，权重显存 5.11 GiB（bf16 7.83 GiB），decode 中位 14.8 ms/tok；
+- 与 bf16 同前缀 16 步：最大差 4.81、平均 0.244、最小余弦 0.963、top-1 15/16；与我们现场量化的 w8a8 对比：
+  最大差 2.37、最小余弦 0.971、top-1 15/16——两者误差量级一致，精度差异来自 W8A8 本身而非实现；
+- 序列敏感性：GDN 递推状态会把 1 LSB 权重差异放大——在部分 decode 序列（如现场量化模型自己贪心生成的
+  `The capital of France is` 循环续写）的个别步，同一前缀下两者 logits 最大差可达 ~15（余弦 ~0.55），
+  因此测试统一用 bf16 贪心 token 做 teacher-forcing 前缀；
+- 服务端冒烟：`python examples/run_server.py --model-path D:\models\Qwen3.5-4B-W8A8` 直接可用，
+  `/v1/chat/completions` 返回通顺中文回答；
+- 测试：`tests/test_quantization.py` 新增合成预量化 / 混合 checkpoint 2 项与真实预量化对照 1 项，全量 34 项通过。

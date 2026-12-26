@@ -13,6 +13,7 @@ from ..config import ModelConfig
 from ..executor.forward_batch import ForwardBatch
 from ..layers.attention import Qwen3_5Attention
 from ..layers.linear import (
+    LinearBase,
     MergedColumnParallelLinear,
     ParallelLMHead,
     RowParallelLinear,
@@ -60,20 +61,46 @@ def canonical_weight_name(name: str, tie_word_embeddings: bool) -> str | None:
     return name
 
 
+def _normalize_quantization(value: str | None) -> str | None:
+    if value in (None, "", "none"):
+        return None
+    if value == "w8a8":
+        return value
+    raise ValueError(f"unsupported quantization: {value!r} (supported: 'w8a8')")
+
+
 class Qwen3_5MLP(nn.Module):
-    def __init__(self, config: ModelConfig, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(
+        self,
+        config: ModelConfig,
+        dtype: torch.dtype,
+        device: torch.device,
+        quantization: str | None = None,
+    ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
             config.hidden_size,
             [config.intermediate_size, config.intermediate_size],
             dtype=dtype,
             device=device,
+            quantization=quantization,
         )
         self.down_proj = RowParallelLinear(
-            config.intermediate_size, config.hidden_size, dtype=dtype, device=device
+            config.intermediate_size,
+            config.hidden_size,
+            dtype=dtype,
+            device=device,
+            quantization=quantization,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.gate_up_proj.is_quantized:
+            # W8A8: two int8 GEMMs (gate / up) then fused SwiGLU + per-token quant.
+            gate, up = self.gate_up_proj.forward_two_shards(hidden_states, out_dtype=hidden_states.dtype)
+            activated_q, activated_scale = tinyops.silu_and_mul_quant(gate, up)
+            return self.down_proj.forward_quantized(
+                activated_q, activated_scale, out_dtype=hidden_states.dtype
+            )
         gate_up = self.gate_up_proj(hidden_states)
         activated = tinyops.gated_activation(gate_up, "silu")
         return self.down_proj(activated)
@@ -81,18 +108,27 @@ class Qwen3_5MLP(nn.Module):
 
 class Qwen3_5DecoderLayer(nn.Module):
     def __init__(
-        self, config: ModelConfig, layer_id: int, dtype: torch.dtype, device: torch.device
+        self,
+        config: ModelConfig,
+        layer_id: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        quantization: str | None = None,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
         self.layer_type = config.layer_types[layer_id]
         if self.layer_type == "linear_attention":
-            self.linear_attn = Qwen3_5GatedDeltaNet(config, layer_id, dtype, device)
+            self.linear_attn = Qwen3_5GatedDeltaNet(
+                config, layer_id, dtype, device, quantization=quantization
+            )
         elif self.layer_type == "full_attention":
-            self.self_attn = Qwen3_5Attention(config, layer_id, dtype, device)
+            self.self_attn = Qwen3_5Attention(
+                config, layer_id, dtype, device, quantization=quantization
+            )
         else:
             raise ValueError(f"unknown layer type: {self.layer_type}")
-        self.mlp = Qwen3_5MLP(config, dtype, device)
+        self.mlp = Qwen3_5MLP(config, dtype, device, quantization=quantization)
         self.input_layernorm = GemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device
         )
@@ -127,11 +163,13 @@ class Qwen3_5ForCausalLM(BaseModel):
         config: ModelConfig,
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device | None = None,
+        quantization: str | None = None,
     ) -> None:
         super().__init__()
         parallel = get_parallel()
         self.config = config
         self.dtype = dtype
+        self.quantization = _normalize_quantization(quantization)
         self.tp_rank = parallel.tp_rank
         self.tp_size = parallel.tp_size
         self.pp_rank = parallel.pp_rank
@@ -175,14 +213,21 @@ class Qwen3_5ForCausalLM(BaseModel):
         else:
             self.embed_tokens = None
         self.layers = nn.ModuleList(
-            [Qwen3_5DecoderLayer(config, i, dtype, device) for i in self.local_layer_ids]
+            [
+                Qwen3_5DecoderLayer(config, i, dtype, device, quantization=self.quantization)
+                for i in self.local_layer_ids
+            ]
         )
         if parallel.is_last_rank:
             self.norm: GemmaRMSNorm | None = GemmaRMSNorm(
                 config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, device=device
             )
             self.lm_head: ParallelLMHead | None = ParallelLMHead(
-                config.hidden_size, config.vocab_size, dtype=dtype, device=device
+                config.hidden_size,
+                config.vocab_size,
+                dtype=dtype,
+                device=device,
+                quantization=self.quantization,
             )
             if config.tie_word_embeddings and self.pp_size == 1:
                 self.lm_head.weight = self.embed_tokens.weight
@@ -197,6 +242,23 @@ class Qwen3_5ForCausalLM(BaseModel):
         )
         self.kv_pool: KVCachePool | None = None
         self.gdn_pool: GDNStatePool | None = None
+
+    @torch.no_grad()
+    def quantize_weights(self) -> int:
+        """Convert every linear weight to int8 (``w8a8`` mode); call after loading.
+
+        The bf16 ``weight`` parameters are replaced by ``weight_q`` /
+        ``weight_scale`` buffers; the embedding table (and the tied lm_head
+        source) stays in the model dtype. Returns the number of quantized layers.
+        """
+        if self.quantization is None:
+            return 0
+        count = 0
+        for module in self.modules():
+            if isinstance(module, LinearBase):
+                module.quantize_weights()
+                count += 1
+        return count
 
     def bind_cache(self, kv_pool: KVCachePool, gdn_pool: GDNStatePool) -> None:
         """Attach runtime KV / GDN state pools to the attention layers."""
@@ -289,10 +351,19 @@ class Qwen3_5ForCausalLM(BaseModel):
                 if marker in name:
                     name = name.replace(marker, f".{param_name}.")
                     module_name = name.rsplit(".", 1)[0]
-                    self.get_submodule(module_name).load_shard(shard_id, loaded_weight)
+                    module = self.get_submodule(module_name)
+                    if name.endswith(".weight_scale"):
+                        module.load_scale_shard(shard_id, loaded_weight)
+                    else:
+                        module.load_shard(shard_id, loaded_weight)
                     loaded.add(name)
                     break
             else:
+                if name.endswith(".weight_scale"):
+                    if not self._load_param_weight(name, loaded_weight):
+                        raise KeyError(f"unexpected checkpoint scale: {raw_name} -> {name}")
+                    loaded.add(name)
+                    continue
                 if name not in params_dict:
                     raise KeyError(f"unexpected checkpoint weight: {raw_name} -> {name}")
                 if not self._load_param_weight(name, loaded_weight):
@@ -307,4 +378,11 @@ class Qwen3_5ForCausalLM(BaseModel):
             raise RuntimeError(
                 f"missing {len(missing)} weights, e.g. {sorted(missing)[:8]}"
             )
+        for module_name, module in self.named_modules():
+            if (
+                isinstance(module, LinearBase)
+                and module.is_quantized
+                and f"{module_name}.weight_scale" not in loaded
+            ):
+                raise RuntimeError(f"quantized layer {module_name} is missing weight_scale")
         return loaded

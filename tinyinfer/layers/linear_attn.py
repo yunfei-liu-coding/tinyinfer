@@ -32,6 +32,7 @@ class _GDNInputProjection(MergedColumnParallelLinear):
         full_value_dim: int,
         dtype: torch.dtype,
         device: torch.device,
+        quantization: str | None = None,
     ) -> None:
         self._full_key_dim = full_key_dim
         self._full_value_dim = full_value_dim
@@ -40,41 +41,51 @@ class _GDNInputProjection(MergedColumnParallelLinear):
             [2 * full_key_dim + full_value_dim, full_value_dim],
             dtype=dtype,
             device=device,
+            quantization=quantization,
         )
 
-    def load_shard(self, shard_id: int, loaded_weight: torch.Tensor) -> None:
+    def _local_rows(self, tensor: torch.Tensor, shard_id: int) -> torch.Tensor:
+        """Select this rank's q/k/v (shard 0) or z (shard 1) rows."""
         key_per = self._full_key_dim // self.tp_size
         value_per = self._full_value_dim // self.tp_size
         if shard_id == 0:
-            expected = (2 * self._full_key_dim + self._full_value_dim, self.input_size)
-            if tuple(loaded_weight.shape) != expected:
-                raise ValueError(
-                    f"shard 0 shape mismatch: {tuple(loaded_weight.shape)} vs {expected}"
-                )
             q_start = self.tp_rank * key_per
             k_start = self._full_key_dim + q_start
             v_start = 2 * self._full_key_dim + self.tp_rank * value_per
-            local = torch.cat(
+            return torch.cat(
                 [
-                    loaded_weight[q_start : q_start + key_per],
-                    loaded_weight[k_start : k_start + key_per],
-                    loaded_weight[v_start : v_start + value_per],
+                    tensor[q_start : q_start + key_per],
+                    tensor[k_start : k_start + key_per],
+                    tensor[v_start : v_start + value_per],
                 ],
                 dim=0,
             )
-            start, end = self.shard_range(0)
-            self.weight.data[start:end].copy_(local)
-        elif shard_id == 1:
-            expected = (self._full_value_dim, self.input_size)
-            if tuple(loaded_weight.shape) != expected:
-                raise ValueError(
-                    f"shard 1 shape mismatch: {tuple(loaded_weight.shape)} vs {expected}"
-                )
+        if shard_id == 1:
             start_full = self.tp_rank * value_per
-            start, end = self.shard_range(1)
-            self.weight.data[start:end].copy_(loaded_weight[start_full : start_full + value_per])
-        else:
-            raise ValueError(f"shard_id {shard_id} out of range for 2 shards")
+            return tensor[start_full : start_full + value_per]
+        raise ValueError(f"shard_id {shard_id} out of range for 2 shards")
+
+    def _full_shard_rows(self, shard_id: int) -> int:
+        if shard_id == 0:
+            return 2 * self._full_key_dim + self._full_value_dim
+        if shard_id == 1:
+            return self._full_value_dim
+        raise ValueError(f"shard_id {shard_id} out of range for 2 shards")
+
+    def load_shard(self, shard_id: int, loaded_weight: torch.Tensor) -> None:
+        expected = (self._full_shard_rows(shard_id), self.input_size)
+        if tuple(loaded_weight.shape) != expected:
+            raise ValueError(
+                f"shard {shard_id} shape mismatch: {tuple(loaded_weight.shape)} vs {expected}"
+            )
+        start, end = self.shard_range(shard_id)
+        target = self._prepare_weight_tensor(loaded_weight)
+        target[start:end].copy_(self._local_rows(loaded_weight, shard_id))
+
+    def load_scale_shard(self, shard_id: int, loaded_scale: torch.Tensor) -> None:
+        scale = self._flatten_scale(loaded_scale, self._full_shard_rows(shard_id))
+        start, end = self.shard_range(shard_id)
+        self._prepare_scale_tensor()[start:end].copy_(self._local_rows(scale, shard_id))
 
 
 class DepthwiseConv1d(nn.Module):
@@ -102,6 +113,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         layer_id: int,
         dtype: torch.dtype,
         device: torch.device,
+        quantization: str | None = None,
     ) -> None:
         super().__init__()
         ctx = get_parallel()
@@ -134,13 +146,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         # Merged projections: in_proj_qkvz = [qkv | z], in_proj_ba = [b | a].
         self.in_proj_qkvz = _GDNInputProjection(
-            config.hidden_size, self._full_key_dim, self._full_value_dim, dtype=dtype, device=device
+            config.hidden_size,
+            self._full_key_dim,
+            self._full_value_dim,
+            dtype=dtype,
+            device=device,
+            quantization=quantization,
         )
         self.in_proj_ba = MergedColumnParallelLinear(
             config.hidden_size,
             [config.linear_num_value_heads, config.linear_num_value_heads],
             dtype=dtype,
             device=device,
+            quantization=quantization,
         )
         # Decay parameters stay float32 (exact upcast of the bf16 checkpoint values).
         self.A_log = nn.Parameter(
@@ -151,7 +169,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         self.norm = RMSNormGated(self.head_v_dim, eps=config.rms_norm_eps, dtype=dtype, device=device)
         self.out_proj = RowParallelLinear(
-            self._full_value_dim, config.hidden_size, dtype=dtype, device=device
+            self._full_value_dim,
+            config.hidden_size,
+            dtype=dtype,
+            device=device,
+            quantization=quantization,
         )
         self.state_pool: GDNStatePool | None = None
 

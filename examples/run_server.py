@@ -21,6 +21,7 @@ def parse_args() -> ServerArgs:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--dtype", default="bfloat16")
+    parser.add_argument("--quantization", default=None, choices=["w8a8"])
     parser.add_argument("--served-model-name", default=None)
     parser.add_argument("--max-running-reqs", type=int, default=8)
     parser.add_argument("--max-num-batched-tokens", type=int, default=8192)
@@ -32,6 +33,7 @@ def parse_args() -> ServerArgs:
         model_path=ns.model_path,
         device=ns.device,
         dtype=ns.dtype,
+        quantization=ns.quantization,
         host=ns.host,
         port=ns.port,
         max_running_reqs=ns.max_running_reqs,

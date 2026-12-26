@@ -53,7 +53,9 @@ class Engine:
         self.model_name = args.model_name
         self.config = ModelConfig.from_pretrained(args.model_path)
         self.tokenizer = Tokenizer(args.model_path)
-        self.model = load_model(args.model_path, device=self.device, dtype=self.dtype)
+        self.model = load_model(
+            args.model_path, device=self.device, dtype=self.dtype, quantization=args.quantization
+        )
         self.model.eval()
 
         num_full_layers = len(
