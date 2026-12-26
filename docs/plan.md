@@ -55,6 +55,7 @@ tinyinfer/
 │   ├── models/
 │   │   ├── base.py          # BaseModel / 层基类 / 权重加载约定
 │   │   ├── qwen3_5.py       # Qwen3_5ForCausalLM + Qwen3_5GatedDeltaNet + Qwen3_5Attention
+│   │   ├── pi05.py          # pi0.5 VLA：SigLIP + 双专家 Gemma + adaRMS + flow matching
 │   │   └── registry.py      # model_type -> 模型类
 │   ├── layers/
 │   │   ├── linear.py        # Replicated / Column / Row / MergedColumn / QKV / VocabEmbedding / LMHead
@@ -74,15 +75,23 @@ tinyinfer/
 │   │   ├── comm.py          # CommBackend 抽象（Windows 默认 gloo）
 │   │   └── pp.py            # PPProxyTensors / PP stage 切分
 │   ├── sampling/sampler.py  # greedy / temperature / top-p / top-k / stop
+│   ├── vla/
+│   │   └── pi05_policy.py   # pi0.5 预处理（图像/状态/提示词）、norm stats、流式 RNG
 │   ├── server/
 │   │   ├── engine.py        # 后台调度线程 + 请求队列 + 流式输出事件
 │   │   ├── tokenizer.py     # HF AutoTokenizer + chat template + 增量 detokenize
-│   │   └── http.py          # FastAPI / uvicorn 接口
+│   │   ├── http.py          # FastAPI / uvicorn 接口（OpenAI 兼容）
+│   │   └── pi05_http.py     # RUABench ruabench.pi05.v1 协议服务
 │   └── utils/
 │       └── weights.py       # safetensors 流式加载、stacked 映射、mmap
+├── tools/
+│   ├── convert_pi05_checkpoint.py  # orbax -> safetensors（需 openpi/jax 环境）
+│   └── gen_pi05_reference.py       # openpi 参考输出（用于数值对照测试）
 ├── tests/
 ├── benchmark/
-└── examples/run_server.py
+└── examples/
+    ├── run_server.py
+    └── run_pi05_server.py
 ```
 
 ## 5. 模型层与 tinyops 映射
@@ -189,6 +198,7 @@ tinyinfer/
 | M2 | KV 块分配器、状态槽池、continuous batching、采样参数 | 块分配/回收单测；多请求并发（混合 prefill/decode）输出与单请求一致 |
 | M3 | FastAPI 服务、tokenizer/chat template、SSE 流式、stop 处理 | `/v1/chat/completions` 流式与非流式端到端输出正确 |
 | M4 | `parallel/` 接口层：ParallelContext、CommBackend(gloo)、分片线性/词表层、PPProxyTensors | tp=pp=1 下全量测试通过；接口可被后续多卡实现复用 |
+| M5 | pi0.5 VLA：orbax 权重转换、SigLIP + 双专家 Gemma + adaRMS + flow matching、预处理、RUABench pi05 HTTP 服务 | 与 openpi JAX 参考在同一观测 + 固定噪声下 actions 最大误差 < 0.01；服务端协议测试通过 |
 
 ## 11. 数值与正确性注意点
 
@@ -197,3 +207,55 @@ tinyinfer/
 - q/gate 拆分得到的是 strided view，喂给 `gemma_rmsnorm` / `apply_rope` 前需 `.contiguous()`
 - `apply_rope` 的 cos/sin 必须是半重复布局 `cat(freqs, freqs)`，与 HF `recomposition_frequencies` 一致
 - `attention_gdn` 的 state 形状为 `(HV, D_v, D_k)`（value 维在前），与 tinyops 文档保持一致
+
+## 12. pi0.5 VLA 支持（M5）
+
+参考实现为 `RUABench-Policy/upstream_deps/openpi`（JAX），本地 checkpoint 为
+`ruabench/ckpt/prepared/panda_gripper/pi05`（orbax，50×8 动作块）。
+
+### 12.1 架构与 tinyops 映射
+
+| 模块 | 计算 | 算子 |
+|---|---|---|
+| SigLIP So400m/14 视觉塔 | 27 层，hidden 1152，16 heads × 72；patch 14，224×224 → 256 token；输出投影到 2048 | `patch_embed`（fp32）、`layernorm`、`linear`、`gelu_tanh`、`attention_prefill(is_causal=False)` |
+| 前缀专家（Gemma 2B） | 18 层，hidden 2048，MLP 16384，8 Q heads / 1 KV head × 256 | `embedding`、`gemma_rmsnorm`、`apply_rope`、`attention_prefill`、`gated_activation("gelu_tanh")`、`linear` |
+| 动作专家（Gemma 300M） | 18 层，hidden 1024，MLP 4096，adaRMSNorm（timestep 调制），与前缀共享 MQA 注意力 | `adarmsnorm`、`gated_residual`、`linear`、`apply_rope`、`attention_prefill` |
+| Flow matching | 10 步 Euler，`t=1→0`；time embedding 用正弦位置编码 + 2 层 MLP（fp32 计算） | `sinusoidal_time_embed`、`flow_update` |
+
+要点：
+
+- 前缀（512 图像 token + 有效提示词 token）双向注意力，动作块 50 个 token 之间也双向（ar_mask `[1, 0, ...]`），并对全部前缀双向；
+- 被 mask 的 token（`right_wrist` 零图像、提示词 padding）不参与任何注意力，因此实现里直接丢弃，前缀 K/V 按层缓存供 10 个去噪步复用；
+- RoPE：`freq_exponents = (2/D) * arange(D/2)`（NeoX rotate-half，fp32 计算后回 bf16）；
+- 权重全部 bf16；`action_in_proj` 与 time MLP 按参考实现走 fp32 计算（bf16 权重提升到 fp32）。
+
+### 12.2 权重转换
+
+`tools/convert_pi05_checkpoint.py`（用 openpi 的 jax 环境运行）把 orbax 的 32 卡分片 checkpoint
+还原为单机 numpy，按 PyTorch 布局转置/合并（qkv、gate_up、vision qkv），输出到
+`d:/work2027/models/pi05-rbench-panda/`：`model.safetensors`（bf16，6.7 GB）、`config.json`、
+`norm_stats.json`、`paligemma_tokenizer.model`。
+
+### 12.3 预处理与后处理
+
+`tinyinfer/vla/pi05_policy.py` 复刻 openpi 推理管线：
+
+1. 状态 quantile 归一化（`q01/q99 → [-1,1]`）；
+2. 提示词离散化状态编码：`Task: {prompt}, State: {8 个 256 档整数};\nAction: `，PaligemmaTokenizer（max_len 200）；
+3. 图像 `resize_with_pad`：与 `openpi_client.image_tools` 一致，**PIL bilinear** 等比缩放 + 黑边填充到 224，转 `[-1,1]` fp32；`wrist_rgb` 为空时用全零图（与 openpi 服务端一致）；
+4. 动作后处理：`Unnormalize(quantile)` → 前 7 维叠加原状态（`AbsoluteActions`，夹爪保持绝对）→ 取前 8 维；
+5. `Pi05StreamRng`：按 (stream, episode) 维护噪声序列，复刻 RUABench `EpisodeRNG` 语义。
+
+### 12.4 服务端
+
+`tinyinfer/server/pi05_http.py` + `examples/run_pi05_server.py` 实现 `ruabench.pi05.v1` 协议：
+`GET /metadata`（panda_8dof 契约）、`POST /infer`（PNG base64 图像 + state + prompt → 50×8 actions）、
+`POST /reset`。错误返回 400/500 且带 `{"error": ...}`。
+
+### 12.5 验证结果
+
+- 与 openpi JAX 参考在同一观测、固定噪声下对比：actions 最大绝对误差 0.0032、平均 3.3e-4；
+  中间张量：lang embedding 逐位一致，视觉特征差异 ≤ 2 ulp（bf16），`v_t` 首步最大误差 0.016；
+- 预处理：tokenizer / state 归一化 / resize 与 openpi 输出逐位一致；
+- 单次推理（5070 Ti，10 步）约 125 ms，权重加载约 3.4 s；
+- 测试：`tests/test_pi05.py` 8 项（含真实权重对照与 HTTP 端到端），全量 27 项通过。
