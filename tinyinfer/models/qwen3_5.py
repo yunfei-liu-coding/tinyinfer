@@ -93,14 +93,25 @@ class Qwen3_5MLP(nn.Module):
             quantization=quantization,
         )
 
+    def forward_quantized(
+        self,
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """W8A8 path on an already-quantized activation (fused norm + quant)."""
+        gate_up = self.gate_up_proj.forward_quantized(x_q, x_scale, out_dtype=out_dtype)
+        gate, up = gate_up.split(self.gate_up_proj.output_sizes, dim=-1)
+        activated_q, activated_scale = tinyops.silu_and_mul_quant(
+            gate.contiguous(), up.contiguous()
+        )
+        return self.down_proj.forward_quantized(activated_q, activated_scale, out_dtype=out_dtype)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.gate_up_proj.is_quantized:
-            # W8A8: two int8 GEMMs (gate / up) then fused SwiGLU + per-token quant.
-            gate, up = self.gate_up_proj.forward_two_shards(hidden_states, out_dtype=hidden_states.dtype)
-            activated_q, activated_scale = tinyops.silu_and_mul_quant(gate, up)
-            return self.down_proj.forward_quantized(
-                activated_q, activated_scale, out_dtype=hidden_states.dtype
-            )
+            # W8A8: one int8 GEMM over the merged gate|up weight, then fused SwiGLU + quant.
+            x_q, x_scale = tinyops.quantize_per_token(hidden_states.contiguous())
+            return self.forward_quantized(x_q, x_scale, hidden_states.dtype)
         gate_up = self.gate_up_proj(hidden_states)
         activated = tinyops.gated_activation(gate_up, "silu")
         return self.down_proj(activated)
@@ -142,19 +153,58 @@ class Qwen3_5DecoderLayer(nn.Module):
         positions: torch.Tensor,
         cos_sin: tuple[torch.Tensor, torch.Tensor],
         forward_batch: ForwardBatch,
-    ) -> torch.Tensor:
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        if self.layer_type == "linear_attention":
-            hidden_states = self.linear_attn(hidden_states, forward_batch)
-        else:
-            hidden_states = self.self_attn(hidden_states, positions, cos_sin, forward_batch)
-        hidden_states = residual + hidden_states
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one decoder layer, fusing residual adds with the next RMSNorm.
 
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        return residual + hidden_states
+        ``hidden_states`` is either the layer input (``residual is None``, first
+        layer) or the pending sublayer output from the previous layer.
+        Returns ``(pending_output, residual_stream)``; the caller fuses the final
+        residual add with the next layer's input norm (or the final norm).
+        """
+        dtype = hidden_states.dtype
+        if self.layer_type == "linear_attention":
+            attn_quantized = self.linear_attn.in_proj_qkvz.is_quantized
+        else:
+            attn_quantized = self.self_attn.qkv_proj.is_quantized
+        mlp_quantized = self.mlp.gate_up_proj.is_quantized
+
+        x_q = x_scale = None
+        if residual is None:
+            residual = hidden_states
+            if attn_quantized:
+                x_q, x_scale = self.input_layernorm.forward_quant(hidden_states)
+            else:
+                hidden_states = self.input_layernorm(hidden_states)
+        elif attn_quantized:
+            residual, x_q, x_scale = self.input_layernorm.forward_add_quant(
+                hidden_states, residual, inplace=True
+            )
+        else:
+            residual, hidden_states = self.input_layernorm.forward_add(
+                hidden_states, residual, inplace=True
+            )
+
+        if self.layer_type == "linear_attention":
+            attn_out = self.linear_attn(
+                hidden_states, forward_batch, x_q=x_q, x_scale=x_scale
+            )
+        else:
+            attn_out = self.self_attn(
+                hidden_states, positions, cos_sin, forward_batch, x_q=x_q, x_scale=x_scale
+            )
+
+        if mlp_quantized:
+            residual, x_q, x_scale = self.post_attention_layernorm.forward_add_quant(
+                attn_out, residual, inplace=True
+            )
+            mlp_out = self.mlp.forward_quantized(x_q, x_scale, dtype)
+        else:
+            residual, normed = self.post_attention_layernorm.forward_add(
+                attn_out, residual, inplace=True
+            )
+            mlp_out = self.mlp(normed)
+        return mlp_out, residual
 
 
 class Qwen3_5ForCausalLM(BaseModel):
@@ -240,6 +290,11 @@ class Qwen3_5ForCausalLM(BaseModel):
             config.max_position_embeddings,
             device=device,
         )
+        # Decoder-layer projections reuse static output buffers per shape (decode
+        # allocation-free); the lm_head is excluded because its output is returned.
+        for module in self.layers.modules():
+            if isinstance(module, LinearBase):
+                module.enable_out_reuse()
         self.kv_pool: KVCachePool | None = None
         self.gdn_pool: GDNStatePool | None = None
 
@@ -277,11 +332,14 @@ class Qwen3_5ForCausalLM(BaseModel):
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor | None = None,
         pp_proxy_tensors: PPProxyTensors | None = None,
+        *,
+        static_rope: bool = False,
     ) -> torch.Tensor | PPProxyTensors:
         """Run this pipeline stage's layers.
 
         Returns hidden states ``(T, hidden_size)`` on the last PP stage and a
         :class:`PPProxyTensors` holding ``hidden_states`` on earlier stages.
+        ``static_rope=True`` skips the host-side RoPE capacity check (CUDA Graph).
         """
         if pp_proxy_tensors is not None:
             hidden_states = pp_proxy_tensors["hidden_states"]
@@ -293,13 +351,38 @@ class Qwen3_5ForCausalLM(BaseModel):
             raise RuntimeError(
                 "first PP stage needs input_ids or input_embeds; other stages need pp_proxy_tensors"
             )
-        cos_sin = self.rotary(positions)
+        cos_sin = self.rotary(positions, static=static_rope)
+        # Full-attention layers append their (layer_id, k, v) here; the flush below
+        # writes every layer's K/V into the paged cache with a single kernel launch.
+        forward_batch.pending_kv = []
+        residual: torch.Tensor | None = None
         for layer in self.layers:
-            hidden_states = layer(hidden_states, positions, cos_sin, forward_batch)
+            hidden_states, residual = layer(
+                hidden_states, positions, cos_sin, forward_batch, residual
+            )
+        pending = forward_batch.pending_kv
+        forward_batch.pending_kv = None
+        if pending:
+            assert self.kv_pool is not None
+            assert forward_batch.kv_block_ids is not None and forward_batch.kv_offsets is not None
+            self.kv_pool.flush_pending(pending, forward_batch.kv_block_ids, forward_batch.kv_offsets)
         if self.pp_rank != self.pp_size - 1:
+            if residual is not None:
+                hidden_states = residual + hidden_states
             return PPProxyTensors({"hidden_states": hidden_states})
         assert self.norm is not None
-        return self.norm(hidden_states)
+        lm_head_quantized = self.lm_head is not None and self.lm_head.is_quantized
+        if residual is None:
+            # No local layers ran on this stage; normalize the input directly.
+            if lm_head_quantized:
+                return self.norm.forward_quant(hidden_states)
+            return self.norm(hidden_states)
+        if lm_head_quantized:
+            # Fuse the last residual add + final norm + lm_head input quantization.
+            _, q, scale = self.norm.forward_add_quant(hidden_states, residual, inplace=True)
+            return (q, scale)
+        _, normed = self.norm.forward_add(hidden_states, residual, inplace=True)
+        return normed
 
     def _load_param_weight(self, name: str, loaded_weight: torch.Tensor) -> bool:
         """Route a tensor to the deepest module implementing ``load_weight``."""

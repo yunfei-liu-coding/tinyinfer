@@ -97,6 +97,7 @@ class Scheduler:
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []
         self._next_request_id = 0
+        self._token_seq_ids_cache: dict[int, torch.Tensor] = {}
 
     # ------------------------------------------------------------------ requests
     def add_request(
@@ -272,11 +273,23 @@ class Scheduler:
 
         input_ids_tensor = torch.tensor(input_ids, dtype=torch.int64, device=self.device)
         positions_tensor = torch.tensor(positions, dtype=torch.int64, device=self.device)
+        if num_prefill == 0:
+            # Pure decode always uses rows 0..B-1; reuse the cached arange tensor.
+            token_seq_ids_tensor = self._token_seq_ids_cache.get(num_decode)
+            if token_seq_ids_tensor is None:
+                token_seq_ids_tensor = torch.arange(
+                    num_decode, dtype=torch.int64, device=self.device
+                )
+                self._token_seq_ids_cache[num_decode] = token_seq_ids_tensor
+        else:
+            token_seq_ids_tensor = torch.tensor(
+                token_seq_ids, dtype=torch.int64, device=self.device
+            )
         forward_batch = ForwardBatch(
             seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=self.device),
             req_slots=req_slots,
             block_tables=block_tables,
-            token_seq_ids=torch.tensor(token_seq_ids, dtype=torch.int64, device=self.device),
+            token_seq_ids=token_seq_ids_tensor,
             cu_seqlens_q=(
                 torch.tensor(cu_seqlens_q, dtype=torch.int32, device=self.device)
                 if num_prefill > 0

@@ -176,6 +176,39 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             quantization=quantization,
         )
         self.state_pool: GDNStatePool | None = None
+        # W8A8 only: one int8 GEMM serves both projections (built lazily on first use).
+        self._qkvz_rows = self.conv_dim + self.value_dim
+        self._merged_weight_q: torch.Tensor | None = None
+        self._merged_weight_scale: torch.Tensor | None = None
+        self._merged_out_cache: dict[tuple, torch.Tensor] = {}
+
+    def _merged_out_buffer(
+        self, num_tokens: int, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        """Static output buffer for the merged W8A8 projection (same-shape reuse)."""
+        key = (num_tokens, dtype, device)
+        buf = self._merged_out_cache.get(key)
+        if buf is None:
+            assert self._merged_weight_q is not None
+            buf = torch.empty(
+                (num_tokens, self._merged_weight_q.shape[0]), dtype=dtype, device=device
+            )
+            self._merged_out_cache[key] = buf
+        return buf
+
+    def _merge_quantized_proj(self) -> None:
+        """Pack the quantized qkvz and ba projections into one int8 weight buffer."""
+        qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
+        assert qkvz.weight_q is not None and ba.weight_q is not None
+        assert qkvz.weight_scale is not None and ba.weight_scale is not None
+        weight_q = torch.cat([qkvz.weight_q, ba.weight_q], dim=0)
+        weight_scale = torch.cat([qkvz.weight_scale, ba.weight_scale], dim=0)
+        qkvz.weight_q = weight_q[: self._qkvz_rows]
+        qkvz.weight_scale = weight_scale[: self._qkvz_rows]
+        ba.weight_q = weight_q[self._qkvz_rows :]
+        ba.weight_scale = weight_scale[self._qkvz_rows :]
+        self._merged_weight_q = weight_q
+        self._merged_weight_scale = weight_scale
 
     def load_weight(self, param_name: str, loaded_weight: torch.Tensor) -> None:
         """Load GDN-specific checkpoint tensors with head-aware TP slicing."""
@@ -241,12 +274,39 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             slot = int(forward_batch.req_slots[row_offset + seq_idx])
             conv_state[slot].copy_(tail.t())
 
-    def forward(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        x_q: torch.Tensor | None = None,
+        x_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if self.state_pool is None:
             raise RuntimeError("GDN state pool is not bound; call model.bind_cache() first")
         num_tokens = hidden_states.shape[0]
-        qkvz = self.in_proj_qkvz(hidden_states)
-        ba = self.in_proj_ba(hidden_states)
+        if self.in_proj_qkvz.is_quantized:
+            # W8A8: one quantize + one int8 GEMM serves both qkvz and ba.
+            if self._merged_weight_q is None:
+                self._merge_quantized_proj()
+            if x_q is None or x_scale is None:
+                x_q, x_scale = tinyops.quantize_per_token(hidden_states.contiguous())
+            merged = tinyops.linear_w8a8(
+                x_q,
+                x_scale,
+                self._merged_weight_q,
+                self._merged_weight_scale,
+                None,
+                out_dtype=hidden_states.dtype,
+                out=self._merged_out_buffer(
+                    num_tokens, hidden_states.dtype, hidden_states.device
+                ),
+            )
+            qkvz = merged[:, : self._qkvz_rows]
+            ba = merged[:, self._qkvz_rows :]
+        else:
+            qkvz = self.in_proj_qkvz(hidden_states)
+            ba = self.in_proj_ba(hidden_states)
         mixed_qkv, z = qkvz.split((self.conv_dim, self.value_dim), dim=-1)
         b, a = ba.split((self.num_v_heads, self.num_v_heads), dim=-1)
         mixed_qkv = mixed_qkv.contiguous()
@@ -260,10 +320,79 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         num_decode = forward_batch.num_decode_seqs
         num_prefill = forward_batch.num_prefill_seqs
 
-        q = torch.empty((num_tokens, self.key_dim), dtype=hidden_states.dtype, device=hidden_states.device)
-        k = torch.empty((num_tokens, self.key_dim), dtype=hidden_states.dtype, device=hidden_states.device)
-        v = torch.empty((num_tokens, self.value_dim), dtype=hidden_states.dtype, device=hidden_states.device)
-        if num_decode > 0:
+        if num_prefill == 0:
+            # Decode-only: conv state pool + GDN state pool, no output assembly copies.
+            q, k, v = tinyops.causal_conv_decode(
+                mixed_qkv,
+                conv_state,
+                conv_weight,
+                split_sizes,
+                "silu",
+                state_indices=forward_batch.req_slots,
+            )
+            q = q.view(num_tokens, self.num_k_heads, self.head_k_dim)
+            k = k.view(num_tokens, self.num_k_heads, self.head_k_dim)
+            v = v.view(num_tokens, self.num_v_heads, self.head_v_dim)
+            # Decode uses the padded 4-D layout with a single step per sequence.
+            out_dec, _ = tinyops.attention_gdn(
+                q.unsqueeze(1),
+                k.unsqueeze(1),
+                v.unsqueeze(1),
+                a.unsqueeze(1),
+                b.unsqueeze(1),
+                self.A_log,
+                self.dt_bias,
+                scale=self.scale,
+                use_qk_l2norm=True,
+                l2norm_eps=self.l2norm_eps,
+                initial_state=rec_state,
+                state_indices=forward_batch.req_slots,
+            )
+            out = out_dec.squeeze(1)
+        elif num_decode == 0:
+            # Prefill-only: ragged causal_conv + GDN cu_seqlens path, no assembly copies.
+            qp, kp, vp = tinyops.causal_conv(
+                mixed_qkv,
+                conv_weight,
+                split_sizes,
+                "silu",
+                cu_seqlens=forward_batch.cu_seqlens_q,
+            )
+            self._write_prefill_conv_state(conv_state, mixed_qkv, forward_batch, 0)
+            q = qp.view(num_tokens, self.num_k_heads, self.head_k_dim)
+            k = kp.view(num_tokens, self.num_k_heads, self.head_k_dim)
+            v = vp.view(num_tokens, self.num_v_heads, self.head_v_dim)
+            output_state = torch.empty(
+                (num_prefill, self.num_v_heads, self.head_v_dim, self.head_k_dim),
+                dtype=torch.float32,
+                device=hidden_states.device,
+            )
+            out, _ = tinyops.attention_gdn(
+                q,
+                k,
+                v,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                scale=self.scale,
+                use_qk_l2norm=True,
+                l2norm_eps=self.l2norm_eps,
+                output_state=output_state,
+                cu_seqlens=forward_batch.cu_seqlens_q,
+            )
+            rec_state[forward_batch.req_slots.to(torch.int64)] = output_state
+        else:
+            # Mixed batch: decode rows first, then ragged prefill rows.
+            q = torch.empty(
+                (num_tokens, self.key_dim), dtype=hidden_states.dtype, device=hidden_states.device
+            )
+            k = torch.empty(
+                (num_tokens, self.key_dim), dtype=hidden_states.dtype, device=hidden_states.device
+            )
+            v = torch.empty(
+                (num_tokens, self.value_dim), dtype=hidden_states.dtype, device=hidden_states.device
+            )
             qd, kd, vd = tinyops.causal_conv_decode(
                 mixed_qkv[:num_decode],
                 conv_state,
@@ -275,7 +404,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             q[:num_decode] = qd
             k[:num_decode] = kd
             v[:num_decode] = vd
-        if num_prefill > 0:
             prefill_qkv = mixed_qkv[num_decode:]
             qp, kp, vp = tinyops.causal_conv(
                 prefill_qkv,
@@ -289,17 +417,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             v[num_decode:] = vp
             self._write_prefill_conv_state(conv_state, prefill_qkv, forward_batch, num_decode)
 
-        q = q.view(num_tokens, self.num_k_heads, self.head_k_dim)
-        k = k.view(num_tokens, self.num_k_heads, self.head_k_dim)
-        v = v.view(num_tokens, self.num_v_heads, self.head_v_dim)
+            q = q.view(num_tokens, self.num_k_heads, self.head_k_dim)
+            k = k.view(num_tokens, self.num_k_heads, self.head_k_dim)
+            v = v.view(num_tokens, self.num_v_heads, self.head_v_dim)
 
-        out = torch.empty(
-            (num_tokens, self.num_v_heads, self.head_v_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
-        if num_decode > 0:
-            # Decode uses the padded 4-D layout with a single step per sequence.
+            out = torch.empty(
+                (num_tokens, self.num_v_heads, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
             out_dec, _ = tinyops.attention_gdn(
                 q[:num_decode].unsqueeze(1),
                 k[:num_decode].unsqueeze(1),
@@ -315,7 +441,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 state_indices=forward_batch.req_slots[:num_decode],
             )
             out[:num_decode] = out_dec.squeeze(1)
-        if num_prefill > 0:
             output_state = torch.empty(
                 (num_prefill, self.num_v_heads, self.head_v_dim, self.head_k_dim),
                 dtype=torch.float32,
@@ -339,8 +464,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             slots = forward_batch.req_slots[num_decode:].to(torch.int64)
             rec_state[slots] = output_state
 
-        normed = self.norm(
-            out.reshape(num_tokens * self.num_v_heads, self.head_v_dim),
-            z.reshape(num_tokens * self.num_v_heads, self.head_v_dim),
-        )
+        if self.out_proj.is_quantized:
+            # Fuse the gated norm with the out_proj input quantization: norm per
+            # head over head_v_dim, per-token scale over the flattened value_dim.
+            q, scale = self.norm.forward_quant(out, z)
+            return self.out_proj.forward_quantized(
+                q.view(num_tokens, self.value_dim), scale, out_dtype=hidden_states.dtype
+            )
+        out_2d = out.reshape(num_tokens * self.num_v_heads, self.head_v_dim)
+        z_2d = z.reshape(num_tokens * self.num_v_heads, self.head_v_dim)
+        normed = self.norm(out_2d, z_2d)
         return self.out_proj(normed.view(num_tokens, self.value_dim))

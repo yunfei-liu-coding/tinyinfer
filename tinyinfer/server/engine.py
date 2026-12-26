@@ -90,6 +90,7 @@ class Engine:
             block_size=args.block_size,
             num_slots=args.max_running_reqs,
             num_blocks=num_blocks,
+            cuda_graph=args.cuda_graph,
         )
         if eos_token_ids is None:
             eos_token_ids = self.tokenizer.eos_token_ids

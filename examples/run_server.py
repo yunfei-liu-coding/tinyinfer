@@ -28,6 +28,12 @@ def parse_args() -> ServerArgs:
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--kv-cache-mb", type=int, default=1024)
     parser.add_argument("--max-context-len", type=int, default=32768)
+    parser.add_argument(
+        "--cuda-graph",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="capture decode-only batches with CUDA Graph (CUDA, tp=pp=1)",
+    )
     ns = parser.parse_args()
     return ServerArgs(
         model_path=ns.model_path,
@@ -42,6 +48,7 @@ def parse_args() -> ServerArgs:
         kv_cache_mb=ns.kv_cache_mb,
         max_context_len=ns.max_context_len,
         served_model_name=ns.served_model_name,
+        cuda_graph=ns.cuda_graph,
     )
 
 

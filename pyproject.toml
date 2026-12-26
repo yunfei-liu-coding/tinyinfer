@@ -15,6 +15,8 @@ dependencies = [
     "transformers",
     "fastapi",
     "uvicorn",
+    "numpy",
+    "python-multipart",
 ]
 
 [tool.setuptools.packages.find]

@@ -33,6 +33,7 @@ from helpers import make_tiny_hf_model
 from tinyinfer.config import ModelConfig
 from tinyinfer.executor.model_runner import ModelRunner
 from tinyinfer.layers.linear import LinearBase
+from tinyinfer.layers.linear_attn import Qwen3_5GatedDeltaNet
 from tinyinfer.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5MLP
 from tinyinfer.models.registry import detect_checkpoint_quantization, load_model
 from tinyinfer.utils.weights import iter_safetensors
@@ -141,6 +142,47 @@ def test_w8a8_mlp_fused_matches_unfused() -> None:
         unfused = mlp.down_proj.forward_quantized(act_q, act_scale, out_dtype=torch.float32)
     assert fused.shape == unfused.shape == (5, config.hidden_size)
     torch.testing.assert_close(fused, unfused, atol=1e-4, rtol=1e-4)
+
+
+def test_w8a8_gdn_merged_projection_matches_unfused() -> None:
+    torch.manual_seed(0)
+    hf_model = make_tiny_hf_model()
+    with tempfile.TemporaryDirectory() as tmp:
+        hf_model.save_pretrained(tmp)
+        config = ModelConfig.from_pretrained(tmp)
+    gdn = Qwen3_5GatedDeltaNet(
+        config, 0, torch.float32, torch.device("cpu"), quantization="w8a8"
+    )
+    with torch.no_grad():
+        for param in gdn.parameters():
+            param.normal_(0.0, 0.1)
+        gdn.in_proj_qkvz.quantize_weights()
+        gdn.in_proj_ba.quantize_weights()
+    qkvz_w, qkvz_s = gdn.in_proj_qkvz.weight_q.clone(), gdn.in_proj_qkvz.weight_scale.clone()
+    ba_w, ba_s = gdn.in_proj_ba.weight_q.clone(), gdn.in_proj_ba.weight_scale.clone()
+
+    x = torch.randn(5, config.hidden_size)
+    with torch.no_grad():
+        gdn._merge_quantized_proj()
+        x_q, x_scale = tinyops.quantize_per_token(x.contiguous())
+        merged = tinyops.linear_w8a8(
+            x_q,
+            x_scale,
+            gdn._merged_weight_q,
+            gdn._merged_weight_scale,
+            None,
+            out_dtype=torch.float32,
+        )
+        qkvz_ref = tinyops.linear_w8a8(
+            x_q, x_scale, qkvz_w, qkvz_s, None, out_dtype=torch.float32
+        )
+        ba_ref = tinyops.linear_w8a8(x_q, x_scale, ba_w, ba_s, None, out_dtype=torch.float32)
+    rows = gdn._qkvz_rows
+    torch.testing.assert_close(merged[:, :rows], qkvz_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(merged[:, rows:], ba_ref, atol=1e-5, rtol=1e-5)
+    # The per-module buffers stay valid views onto the merged weight.
+    assert torch.equal(gdn.in_proj_qkvz.weight_q, qkvz_w)
+    assert torch.equal(gdn.in_proj_ba.weight_q, ba_w)
 
 
 def _is_linear_weight(name: str, tensor: torch.Tensor) -> bool:
@@ -453,6 +495,7 @@ def test_w8a8_prequantized_real_matches_onthefly() -> None:
 def main() -> None:
     test_w8a8_rejects_unknown_quantization()
     test_w8a8_mlp_fused_matches_unfused()
+    test_w8a8_gdn_merged_projection_matches_unfused()
     test_w8a8_load_prequantized_checkpoint()
     test_w8a8_load_mixed_checkpoint()
     test_w8a8_synthetic_matches_bf16()

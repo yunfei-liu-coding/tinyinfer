@@ -45,15 +45,33 @@ class RotaryEmbedding(nn.Module):
         self.cos_cache = emb.cos().contiguous()
         self.sin_cache = emb.sin().contiguous()
 
-    def forward(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    @torch.no_grad()
+    def ensure_capacity(self, length: int) -> None:
+        """Prebuild the cos/sin tables up to ``length`` positions (no host sync afterwards)."""
+        if length > self.max_position_embeddings:
+            raise ValueError(
+                f"position {length - 1} exceeds max_position_embeddings={self.max_position_embeddings}"
+            )
+        if length > self.cos_cache.shape[0]:
+            self._build_cache(length)
+
+    def forward(
+        self, positions: torch.Tensor, *, static: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Look up cos/sin for ``positions``.
+
+        ``static=True`` skips the ``max().item()`` capacity check so the lookup is
+        safe inside CUDA Graph capture; the caller must have called
+        :meth:`ensure_capacity` beforehand.
+        """
         if positions.numel() == 0:
             raise ValueError("positions must not be empty")
-        max_pos = int(positions.max().item()) + 1
-        if max_pos > self.cos_cache.shape[0]:
+        if not static:
+            max_pos = int(positions.max().item()) + 1
             if max_pos > self.max_position_embeddings:
                 raise ValueError(
                     f"position {max_pos - 1} exceeds max_position_embeddings={self.max_position_embeddings}"
                 )
-            self._build_cache(max_pos)
+            self.ensure_capacity(max_pos)
         pos = positions.to(torch.int64)
         return self.cos_cache[pos], self.sin_cache[pos]

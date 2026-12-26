@@ -46,36 +46,69 @@ class PagedAttentionBackend:
 
         ``q`` is ``(T, Hq, D)``, ``k`` / ``v`` are ``(T, Hk, D)``. Decode tokens
         occupy rows ``[0, num_decode_seqs)`` and prefill tokens the remaining rows.
+        Pure decode and pure prefill batches skip the output assembly copy.
+
+        When ``forward_batch.pending_kv`` is set, the scatter write is deferred to
+        the step end (all full-attention layers flushed by one kernel); decode
+        attention then reads the current token from ``k`` / ``v`` directly
+        (``k_new`` / ``v_new``) instead of from the cache.
         """
-        kv_pool.write(
-            layer_id,
-            k,
-            v,
-            positions,
-            forward_batch.token_seq_ids,
-            forward_batch.block_tables,
-        )
+        block_ids = forward_batch.kv_block_ids
+        offsets = forward_batch.kv_offsets
+        if block_ids is None or offsets is None:
+            block_ids, offsets = kv_pool.token_indices(
+                positions, forward_batch.token_seq_ids, forward_batch.block_tables
+            )
+            forward_batch.kv_block_ids = block_ids
+            forward_batch.kv_offsets = offsets
+        pending = forward_batch.pending_kv
+        if pending is not None:
+            pending.append((layer_id, k, v))
+        else:
+            kv_pool.write(layer_id, k, v, block_ids=block_ids, offsets=offsets)
         num_decode = forward_batch.num_decode_seqs
-        attn_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-        if num_decode > 0:
-            k_cache, v_cache = kv_pool.layer_kv(layer_id)
-            attn_out[:num_decode] = tinyops.attention_decode(
-                q[:num_decode],
+        k_cache, v_cache = kv_pool.layer_kv(layer_id)
+        if num_decode == 0:
+            return tinyops.attention_prefill(
+                q,
+                k,
+                v,
+                is_causal=True,
+                sm_scale=self.sm_scale,
+                cu_seqlens_q=forward_batch.cu_seqlens_q,
+            )
+        k_new = k[:num_decode] if pending is not None else None
+        v_new = v[:num_decode] if pending is not None else None
+        if forward_batch.num_prefill_seqs == 0:
+            return tinyops.attention_decode(
+                q,
                 k_cache,
                 v_cache,
                 forward_batch.block_tables[:num_decode],
                 forward_batch.seq_lens[:num_decode],
                 sm_scale=self.sm_scale,
+                k_new=k_new,
+                v_new=v_new,
             )
-        if forward_batch.num_prefill_seqs > 0:
-            attn_out[num_decode:] = tinyops.attention_prefill(
-                q[num_decode:],
-                k[num_decode:],
-                v[num_decode:],
-                is_causal=True,
-                sm_scale=self.sm_scale,
-                cu_seqlens_q=forward_batch.cu_seqlens_q,
-            )
+        attn_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        attn_out[:num_decode] = tinyops.attention_decode(
+            q[:num_decode],
+            k_cache,
+            v_cache,
+            forward_batch.block_tables[:num_decode],
+            forward_batch.seq_lens[:num_decode],
+            sm_scale=self.sm_scale,
+            k_new=k_new,
+            v_new=v_new,
+        )
+        attn_out[num_decode:] = tinyops.attention_prefill(
+            q[num_decode:],
+            k[num_decode:],
+            v[num_decode:],
+            is_causal=True,
+            sm_scale=self.sm_scale,
+            cu_seqlens_q=forward_batch.cu_seqlens_q,
+        )
         return attn_out
 
 
@@ -136,11 +169,19 @@ class Qwen3_5Attention(nn.Module):
         positions: torch.Tensor,
         cos_sin: tuple[torch.Tensor, torch.Tensor],
         forward_batch: ForwardBatch,
+        *,
+        x_q: torch.Tensor | None = None,
+        x_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.kv_pool is None:
             raise RuntimeError("KV cache pool is not bound; call model.bind_cache() first")
         num_tokens = hidden_states.shape[0]
-        qkv = self.qkv_proj(hidden_states)
+        if x_q is not None and x_scale is not None and self.qkv_proj.is_quantized:
+            qkv = self.qkv_proj.forward_quantized(
+                x_q, x_scale, out_dtype=hidden_states.dtype
+            )
+        else:
+            qkv = self.qkv_proj(hidden_states)
         if self.attn_output_gate:
             q_gate, k, v = qkv.split((2 * self.q_size, self.kv_size, self.kv_size), dim=-1)
             q, gate = q_gate.view(num_tokens, self.num_heads, 2 * self.head_dim).chunk(2, dim=-1)
@@ -163,6 +204,13 @@ class Qwen3_5Attention(nn.Module):
             q, k, v, self.layer_id, positions, forward_batch, self.kv_pool
         )
         attn_out = attn_out.reshape(num_tokens, self.q_size).contiguous()
+        if self.o_proj.is_quantized:
+            # Fuse the output gate with the o_proj input quantization.
+            if gate is not None:
+                q, scale = tinyops.sigmoid_gate_mul_quant(attn_out, gate)
+            else:
+                q, scale = tinyops.quantize_per_token(attn_out)
+            return self.o_proj.forward_quantized(q, scale, out_dtype=hidden_states.dtype)
         if gate is not None:
             attn_out = tinyops.sigmoid_gate_mul(attn_out, gate)
         return self.o_proj(attn_out)

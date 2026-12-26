@@ -148,6 +148,7 @@ class ServerArgs:
     kv_cache_mb: int = 1024
     max_context_len: int = 32768
     served_model_name: str | None = None
+    cuda_graph: bool = True
 
     @property
     def torch_dtype(self) -> torch.dtype:

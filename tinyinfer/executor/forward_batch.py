@@ -24,6 +24,13 @@ class ForwardBatch:
     cu_seqlens_q: torch.Tensor | None = None  # (num_prefill_seqs + 1,) int32
     num_decode_seqs: int = 0
     num_prefill_seqs: int = 0
+    # Per-token KV write indices, filled once per step and reused by every layer.
+    kv_block_ids: torch.Tensor | None = None  # (T,) int64 physical block id
+    kv_offsets: torch.Tensor | None = None  # (T,) int64 slot inside the block
+    # Deferred per-layer KV writes ``(layer_id, k, v)`` for the current step: the
+    # model forward sets a fresh list, full-attention layers append to it instead
+    # of scattering immediately, and the step end flushes all layers in one kernel.
+    pending_kv: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None
 
     @property
     def num_seqs(self) -> int:

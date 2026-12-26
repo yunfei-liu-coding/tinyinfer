@@ -45,6 +45,30 @@ class LinearBase(nn.Module):
             self.bias = None
         self.register_buffer("weight_q", None, persistent=False)
         self.register_buffer("weight_scale", None, persistent=False)
+        self._out_reuse = False
+        self._out_cache: dict[tuple, torch.Tensor] = {}
+
+    def enable_out_reuse(self) -> None:
+        """Reuse a static output buffer for repeated same-shape calls (decode).
+
+        Only safe for internal layers whose output is consumed within the same
+        forward step (e.g. decoder layer projections); do not enable it on
+        layers whose output is returned to the caller (e.g. the LM head).
+        """
+        self._out_reuse = True
+
+    def _out_buffer(
+        self, x_q: torch.Tensor, out_dtype: torch.dtype
+    ) -> torch.Tensor | None:
+        if not self._out_reuse:
+            return None
+        shape = (*x_q.shape[:-1], self.output_size)
+        key = (shape, out_dtype, x_q.device)
+        buf = self._out_cache.get(key)
+        if buf is None:
+            buf = torch.empty(shape, dtype=out_dtype, device=x_q.device)
+            self._out_cache[key] = buf
+        return buf
 
     @property
     def is_quantized(self) -> bool:
@@ -107,7 +131,13 @@ class LinearBase(nn.Module):
         if self.is_quantized:
             x_q, x_scale = tinyops.quantize_per_token(x.contiguous())
             return tinyops.linear_w8a8(
-                x_q, x_scale, self.weight_q, self.weight_scale, bias, out_dtype=x.dtype
+                x_q,
+                x_scale,
+                self.weight_q,
+                self.weight_scale,
+                bias,
+                out_dtype=x.dtype,
+                out=self._out_buffer(x_q, x.dtype),
             )
         return tinyops.linear(x.contiguous(), self.weight, bias)
 
@@ -126,7 +156,13 @@ class LinearBase(nn.Module):
         if out_dtype is None:
             out_dtype = self._out_dtype
         return tinyops.linear_w8a8(
-            x_q, x_scale, self.weight_q, self.weight_scale, bias, out_dtype=out_dtype
+            x_q,
+            x_scale,
+            self.weight_q,
+            self.weight_scale,
+            bias,
+            out_dtype=out_dtype,
+            out=self._out_buffer(x_q, out_dtype),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -390,33 +426,19 @@ class MergedColumnParallelLinear(LinearBase):
             out = get_comm().all_gather(out, dim=-1)
         return out
 
-    def forward_two_shards(
-        self, x: torch.Tensor, out_dtype: torch.dtype | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """W8A8 path: quantize the input once and run one int8 GEMM per shard."""
+    def forward_quantized(
+        self,
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """W8A8 path on an already-quantized activation (shared input quantization)."""
         if not self.is_quantized:
             raise RuntimeError(f"{type(self).__name__} is not quantized")
-        if len(self.output_sizes) != 2:
-            raise ValueError("forward_two_shards() needs exactly two output shards")
+        out = self._apply_linear_quantized(x_q, x_scale, self.bias, out_dtype)
         if self.gather_output and self.tp_size > 1:
-            raise NotImplementedError("forward_two_shards() does not support gather_output with TP")
-        x_q, x_scale = tinyops.quantize_per_token(x.contiguous())
-        dtype = out_dtype if out_dtype is not None else self._out_dtype
-        outputs: list[torch.Tensor] = []
-        for shard_id in range(2):
-            start, end = self.shard_range(shard_id)
-            bias = None if self.bias is None else self.bias[start:end]
-            outputs.append(
-                tinyops.linear_w8a8(
-                    x_q,
-                    x_scale,
-                    self.weight_q[start:end],
-                    self.weight_scale[start:end],
-                    bias,
-                    out_dtype=dtype,
-                )
-            )
-        return outputs[0], outputs[1]
+            out = get_comm().all_gather(out, dim=-1)
+        return out
 
 
 class Embedding(nn.Module):
@@ -510,3 +532,15 @@ class ParallelLMHead(ColumnParallelLinear):
             device=device,
             quantization=quantization,
         )
+
+    def forward_quantized(
+        self,
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """W8A8 path on an already-quantized activation (fused final norm + quant)."""
+        out = self._apply_linear_quantized(x_q, x_scale, None, out_dtype)
+        if self.gather_output and self.tp_size > 1:
+            out = get_comm().all_gather(out, dim=-1)
+        return out

@@ -56,6 +56,7 @@ tinyinfer/
 │   │   ├── base.py          # BaseModel / 层基类 / 权重加载约定
 │   │   ├── qwen3_5.py       # Qwen3_5ForCausalLM + Qwen3_5GatedDeltaNet + Qwen3_5Attention
 │   │   ├── pi05.py          # pi0.5 VLA：SigLIP + 双专家 Gemma + adaRMS + flow matching
+│   │   ├── whisper.py       # Whisper 语音模型：conv encoder + causal decoder + KV cache
 │   │   └── registry.py      # model_type -> 模型类
 │   ├── layers/
 │   │   ├── linear.py        # Replicated / Column / Row / MergedColumn / QKV / VocabEmbedding / LMHead
@@ -77,11 +78,14 @@ tinyinfer/
 │   ├── sampling/sampler.py  # greedy / temperature / top-p / top-k / stop
 │   ├── vla/
 │   │   └── pi05_policy.py   # pi0.5 预处理（图像/状态/提示词）、norm stats、流式 RNG
+│   ├── audio/
+│   │   └── whisper_transcriber.py # Whisper 前端 + 贪心解码 + 语言检测
 │   ├── server/
 │   │   ├── engine.py        # 后台调度线程 + 请求队列 + 流式输出事件
 │   │   ├── tokenizer.py     # HF AutoTokenizer + chat template + 增量 detokenize
 │   │   ├── http.py          # FastAPI / uvicorn 接口（OpenAI 兼容）
-│   │   └── pi05_http.py     # RUABench ruabench.pi05.v1 协议服务
+│   │   ├── pi05_http.py     # RUABench ruabench.pi05.v1 协议服务
+│   │   └── whisper_http.py  # OpenAI /v1/audio/transcriptions 服务 + WAV 解码/重采样
 │   └── utils/
 │       └── weights.py       # safetensors 流式加载、stacked 映射、mmap
 ├── tools/
@@ -91,7 +95,8 @@ tinyinfer/
 ├── benchmark/
 └── examples/
     ├── run_server.py
-    └── run_pi05_server.py
+    ├── run_pi05_server.py
+    └── run_whisper_server.py
 ```
 
 ## 5. 模型层与 tinyops 映射
@@ -200,6 +205,7 @@ tinyinfer/
 | M4 | `parallel/` 接口层：ParallelContext、CommBackend(gloo)、分片线性/词表层、PPProxyTensors | tp=pp=1 下全量测试通过；接口可被后续多卡实现复用 |
 | M5 | pi0.5 VLA：orbax 权重转换、SigLIP + 双专家 Gemma + adaRMS + flow matching、预处理、RUABench pi05 HTTP 服务 | 与 openpi JAX 参考在同一观测 + 固定噪声下 actions 最大误差 < 0.01；服务端协议测试通过 |
 | M6 | Qwen3.5-4B W8A8 int8 量化：权重 per-channel int8 + 激活 per-token 动态 int8，`--quantization w8a8` 开关 | 量化后权重显存下降 > 30%；与 bf16 同前缀 logits 余弦 ≥ 0.97、贪心首 token 一致；测试全量通过 |
+| M7 | Whisper 语音模型（whisper-large-v3）：conv encoder + causal decoder + 增量 KV cache、贪心解码（语言检测 / translate / suppress）、OpenAI `/v1/audio/transcriptions` 服务 | 与 HF 参考 logits 余弦 ≥ 0.999、贪心 token 一致；真实语音（中/英）转写与翻译文本与 HF 相同；测试全量通过 |
 
 ## 11. 数值与正确性注意点
 
@@ -281,7 +287,7 @@ tinyinfer/
   MLP 的 `gate_up_proj` / `down_proj`，以及 `lm_head`（153 个线性层）；
 - embedding、GDN 的 `conv1d` / `A_log` / `dt_bias` / norm 保持 bf16；tied 模型里 `embed_tokens` 保持 bf16，
   `lm_head` 量化成独立的 int8 副本（权重显存 7.83 GiB → 5.11 GiB）；
-- MLP 融合路径：`MergedColumnParallelLinear.forward_two_shards`（输入只量化一次，两个 row-slice int8 GEMM）
+- MLP 融合路径（后续在 15.3 进一步合并为单个 GEMM）：输入量化一次 → `gate_up_proj.forward_quantized`
   → `silu_and_mul_quant` → `RowParallelLinear.forward_quantized`；
 - 未量化模型路径完全不变（`quantization=None` 时不注册/不使用量化 buffer）。
 
@@ -330,3 +336,312 @@ tinyinfer/
 - 服务端冒烟：`python examples/run_server.py --model-path D:\models\Qwen3.5-4B-W8A8` 直接可用，
   `/v1/chat/completions` 返回通顺中文回答；
 - 测试：`tests/test_quantization.py` 新增合成预量化 / 混合 checkpoint 2 项与真实预量化对照 1 项，全量 34 项通过。
+
+## 14. Whisper 语音模型支持（M7）
+
+本地 checkpoint：ModelScope `AI-ModelScope/whisper-large-v3` 下载到 `D:\models\whisper-large-v3`
+（`model.safetensors` 3.09 GB，1259 个张量，无独立 `proj_out.weight`，输出投影与 `decoder.embed_tokens` 共享权重）。
+参考实现为 HF `WhisperForConditionalGeneration`（transformers 5.17）。
+
+### 14.1 架构与 tinyops 映射
+
+| 模块 | 计算 | 算子 |
+|---|---|---|
+| 前端 | HF `WhisperFeatureExtractor`：16 kHz 单声道 → 128 mel × 3000 帧（30 s，静音补零） | — |
+| Encoder conv | conv1 (128→1280, k=3, pad=1) + GELU → conv2 (1280→1280, k=3, stride=2, pad=1) + GELU，输出 1500 帧 | `unfold + tinyops.linear`（tinyops 暂无通用 strided conv1d）、`gelu` |
+| Encoder 层 | 32 层，d_model 1280，20 heads × 64，FFN 5120，pre-LN + 非因果 self-attn + GELU MLP | `layernorm`、`linear`、`attention_prefill(is_causal=False, sm_scale=1.0)`、`gelu` |
+| Decoder 层 | 32 层，causal self-attn + cross-attn（encoder 状态 K/V 预计算一次复用）+ GELU MLP | `embedding`、`attention_prefill`、`linear`、`layernorm`、`gelu` |
+| 输出投影 | hidden → vocab 51866；checkpoint 缺 `proj_out.weight` 时由 `decoder.embed_tokens` 补齐（tied） | `linear`（LinearBase，支持 `--quantization w8a8`） |
+
+要点：
+
+- 注意力按 HF 顺序在投影后先乘 `head_dim**-0.5`，再 `attention_prefill(sm_scale=1.0)`；
+- decoder 增量解码：self-attn 每层保存 `(k, v)` cache（prompt 一次 prefill 后每步 1 token），cross-attn K/V 按层预计算；
+- 所有线性层（513 个）为 `LinearBase`，`--quantization w8a8` 可现场量化；embedding / norm / conv 保持 bf16；
+- `WhisperConfig` 从 `config.json` 解析，任意规格（tiny / large / turbo）均可加载。
+
+### 14.2 解码流程（`tinyinfer/audio/whisper_transcriber.py`）
+
+复刻 HF greedy + `return_timestamps=False`：
+
+1. 起始 token `<|startoftranscript|>`；未指定 `language` 时单步 decoder 在 `lang_to_id` 语言 token 上取 argmax（与 HF `detect_language` 一致）；
+2. prompt = `[<|startoftranscript|>, <|lang|>, <|transcribe|>|<|translate|>, <|notimestamps|>]`；
+3. 每步屏蔽 `suppress_tokens`，首步额外屏蔽 `begin_suppress_tokens`，并屏蔽全部时间戳 token（`>= no_timestamps_token_id + 1`）；
+4. 上限 `min(max_length, max_target_positions)`，遇 `<|eos|>` 停止；
+5. 超过 30 s 的音频按 30 s 窗口分块转写（语言在首块检测后复用），文本以空格拼接（不输出时间戳）。
+
+### 14.3 服务端（`tinyinfer/server/whisper_http.py` + `examples/run_whisper_server.py`）
+
+- `GET /health`、`GET /v1/models`、`POST /v1/audio/transcriptions`（multipart：`file`、`model`、`language`、`task`、`response_format`）；
+- `response_format`：`json`（`{"text"}`）、`text`、`verbose_json`（`task/language/duration/text`）；`task=translate` 输出英文；
+- 音频解码：WAV PCM（8/16/24/32-bit，多声道下混），非 16 kHz 用 Hann 窗 sinc 重采样到 16 kHz（如 SAPI 22.05 kHz wav）；仅支持 WAV，其他格式返回 400；
+- 推理加互斥锁，错误返回 400/500 且带 `{"detail": ...}`。
+
+### 14.4 验证结果（真实 whisper-large-v3，3080 Ti 12GB，bf16）
+
+- 合成 tiny 模型（fp32，2+2 层）：encoder / 全序列 logits 与 HF 最大误差 < 1e-4；prefill + 单 token 增量与全序列一致；
+  W8A8 现场量化 logits 余弦 > 0.99；
+- 真实模型：随机噪声音频下 encoder / logits 与 HF 余弦 > 0.999，贪心 token（指定语言与自动语言检测）与 HF `generate` 完全一致；
+- 真实语音（Windows SAPI 合成英文 / 中文 wav，22.05 kHz 经重采样）：
+  - en：`The quick brown fox jumps over the lazy dog.`（10 token，自动检测 en）
+  - zh：`今天天气很好,我们一起去公园散步吧。`（16 token，自动检测 zh）
+  - zh + `task=translate`：`The weather is very good today, let's go for a walk in the park.`
+  - 以上三者文本与 HF `generate` 完全一致；
+- 数值细节：真实语音下 encoder 存在大激活通道（层 24 激活幅值 ~1.2e3），bf16 舍入差异经 final LN 放大后
+  encoder 余弦 0.9946 / 最大差 13.1，但 decoder logits 余弦 0.99996 / 最大差 0.25、12/12 top-1 一致，转写结果完全相同；
+- 性能：bf16 加载 4.6 s、权重显存 3.00 GiB；3.8 s 英文音频转写中位 0.17 s、4.9 s 中文音频 0.25 s；
+  W8A8 现场量化加载 2.4 s、显存 1.58 GiB、转写 0.32 s，token 与 bf16 完全一致；
+- 服务端冒烟：`python examples/run_whisper_server.py --model-path D:\models\whisper-large-v3`，
+  curl 上传 SAPI wav 返回 `verbose_json` 与 `text` 均正确；
+- 测试：`tests/test_whisper.py` 8 项（tiny 对照 / 权重严格加载 / W8A8 / WAV 解码重采样 / HTTP 端到端 + 真实权重对照与真实服务），
+  全量 42 项通过。
+
+## 15. Decode 优化：CUDA Graph 与算子融合评估（M8）
+
+### 15.1 瓶颈定位（torch.profiler，5 个 decode step，3080 Ti 12GB）
+
+| 指标 | bf16 | W8A8（现场量化） |
+|---|---:|---:|
+| wall / GPU 时间（ms/tok） | 14.8 / 11.9 | 15.3 / 9.5 |
+| 每步 kernel 启动数 | ~519 | ~857 |
+| 线性层 GPU 时间（ms/tok） | 10.08（`linear`，~833 GB/s） | 7.36（`linear_w8a8` + 反量化，~597 GB/s） |
+| 非线性 GPU 时间（ms/tok） | 1.81 | 1.58 |
+
+结论：
+
+- bf16 decode 已接近显存带宽上限：每 token 读 8.4 GB 权重，`tinyops.linear` 约 833 GB/s（约 91% 实测峰值），
+  非线性的 `causal_conv_decode`（0.63 ms）/ `gemma_rmsnorm`（0.19 ms）/ `gated_activation`（0.18 ms）/ `add`（0.11 ms）
+  合计仅约 15%；
+- W8A8 GPU 时间降到 9.5 ms，但 CPU 侧每步约 857 次 kernel launch + 约 900 次 `aten::empty` 分配，
+  把 wall 时间拖回 15 ms 左右，这是 CUDA Graph 的主要收益来源；
+- 框架已使用 tinyops 现有融合算子（`gated_activation`、`rmsnorm_silu_mul`、`silu_and_mul_quant`、
+  `causal_conv_decode`、`attention_gdn`、`sigmoid_gate_mul`、`gemma_rmsnorm`），
+  再做算子融合最多只能再省约 0.5 ms/tok（约 4–5%），且需要新增 CUDA kernel（`add+rmsnorm`、`rmsnorm+quant`、
+  更快的 `causal_conv_decode`、更高带宽的 int8 GEMV），本期不改 tinyops。
+
+### 15.2 CUDA Graph 实现（`tinyinfer/executor/model_runner.py`）
+
+- 仅对 **纯 decode batch**（`num_prefill_seqs == 0`）按 batch size 懒捕获图；prefill 与混合 batch 走 eager；
+  条件：CUDA、`tp_size == pp_size == 1`、`block_tables` 形状为 `(B, max_blocks)`；
+- 每个 batch size 一份静态输入缓冲（`input_ids / positions / seq_lens / req_slots / block_tables / token_seq_ids`）
+  与捕获输出；replay 前把真实输入 `copy_` 进静态缓冲，返回 `output.clone()`；
+- 捕获使用独立 scratch 资源，不污染真实请求状态：GDN 状态池多分配 1 个 scratch slot；
+  每次捕获临时向 KV 池借 `B` 个 block，捕获结束立即归还（因此 `num_free_blocks` 守恒不变）；
+  捕获后静态 `block_tables` 中的 scratch block id 在每次 replay 前会被真实 block table 覆盖；
+- `RotaryEmbedding` 新增 `ensure_capacity()` 与 `static=True`（跳过 `max().item()` 边界检查），
+  捕获前把 cos/sin 表建到 `max_blocks * block_size`，保证图内无 host 同步；
+- 服务端默认开启：`ServerArgs.cuda_graph = True`，`examples/run_server.py` 提供 `--cuda-graph / --no-cuda-graph`；
+  CPU 设备或 `tp/pp > 1` 自动退化为 eager；
+- 捕获时机：每个 batch size 首次 decode 时执行 3 次 side-stream warmup 后捕获（一次性开销）。
+
+### 15.3 框架侧融合与 CPU 侧开销优化（M8.1）
+
+目标：减少每步 kernel 启动数与 `aten::empty` 分配数（收益同时体现在 eager 路径——prefill / 混合 batch /
+`--no-cuda-graph`——以及图内节点数）。
+
+- **GDN 输入投影合并为单个 int8 GEMM**：`in_proj_qkvz` 与 `in_proj_ba` 共享同一次 `quantize_per_token`，
+  并在首次 W8A8 forward 时把两块 `weight_q` / `weight_scale` 拼进同一 buffer（`_merge_quantized_proj()`），
+  两个模块的 buffer 改为该 buffer 的行切片视图（权重布局、参数名、`load_weights` / 预量化加载 / TP 切片均不变）；
+  每步少 24 次 GEMM + 24 次反量化 kernel；
+- **W8A8 MLP 合并为单个 GEMM**：`gate_up_proj.forward_quantized` 一次算完整 `gate|up`，
+  `split(output_sizes)` 后接 `silu_and_mul_quant`（T=1 时列切片天然 contiguous，无拷贝；T>1 时各补一次 contiguous）；
+  每步少 32 次 GEMM + 32 次反量化 kernel；删除不再使用的 `forward_two_shards`；
+- **GDN 纯 decode / 纯 prefill 分支**（`Qwen3_5GatedDeltaNet.forward`）：不再 `torch.empty` 组装 q/k/v/out
+  再逐段 `copy_`，直接使用 `causal_conv_decode` / `causal_conv` / `attention_gdn` 的输出；
+  每步少 4 次分配 + 4 次拷贝 × 24 层；
+- **Attention 纯 decode / 纯 prefill 分支**（`PagedAttentionBackend.forward`）：直接返回 `attention_decode` /
+  `attention_prefill` 结果，只有混合 batch 才分配并拼接；每步少 1 次分配 + 1 次拷贝 × 8 层；
+- **KV 写入索引每步只算一次**：`KVCachePool.token_indices()` 计算每个 token 的 `(block_id, offset)`，
+  存入 `ForwardBatch.kv_block_ids / kv_offsets`，8 个 full-attention 层复用（图捕获时在图内计算一次，replay 自动重算）；
+- **eager decode 跳过 last-token gather**：纯 decode 的 hidden 每行都是最后 token，直接 `lm_head(hidden)`；
+- **调度器纯 decode 复用 `token_seq_ids = arange(B)` 张量**；图 replay 前不再重复拷贝静态 `token_seq_ids`。
+
+其他可融合点（`add + gemma_rmsnorm`、`gemma_rmsnorm + quantize`、`causal_conv_decode` 提速、
+更高带宽的 int8 GEMV）需要新增/改动 tinyops CUDA kernel，收益约 4–5%，本期不做（M8.2 已实现，见 15.5）。
+
+### 15.4 实测结果（Qwen3.5-4B，真实文本 "The capital of France is"，贪心 24 token）
+
+| 配置 | eager | CUDA Graph | 加速 |
+|---|---:|---:|---:|
+| bf16 | 14.35 ms/tok（69.7 tok/s） | 12.27 ms/tok（81.5 tok/s） | 1.17× |
+| W8A8 现场量化 | 12.73 ms/tok（78.6 tok/s） | 9.20 ms/tok（108.7 tok/s） | 1.38× |
+| W8A8 预量化 checkpoint | 13.00 ms/tok（76.9 tok/s） | 9.11 ms/tok（109.7 tok/s） | 1.43× |
+
+W8A8 每 decode step 的 CPU 侧指标（eager，`torch.profiler` 3 步均值）：
+
+| 指标 | 优化前（15.1 基线） | 仅 CUDA Graph 后 | 本轮优化后 | 降幅 |
+|---|---:|---:|---:|---:|
+| `cudaLaunchKernel` / step | 833 | 833 | 692 | −17% |
+| `aten::empty` / step | 860 | 860 | 636 | −26% |
+| `aten::copy_` / step | 132 | 132 | 19 | −86% |
+| eager decode（ms/tok） | 15.02 | 15.02 | 12.73 | −15% |
+| CUDA Graph decode（ms/tok） | — | 9.88 | 9.20 | −7% |
+
+- 图与 eager 输出 token 完全一致，真实模型 logits 最大差 0.0000（逐位一致）；
+  W8A8 现场量化与预量化 token 完全一致；调度器路径（单请求 W8A8 graph）decode 9.22 ms/tok（108.5 tok/s）；
+- 测试：`tests/test_cuda_graph.py` 3 项（tiny fp32 / tiny W8A8 / 真实 Qwen3.5-4B bf16，
+  含 CPU 退化、并发调度 B=2/3 捕获与 KV 池守恒校验），`test_quantization.py` 新增
+  `test_w8a8_gdn_merged_projection_matches_unfused`（合并 GEMM 与分开 GEMM 结果一致、buffer 视图有效），
+  全量 46 项通过。
+
+### 15.5 M8.2：GEMM 融合 epilogue 与 norm 融合算子
+
+tinyops：
+
+- **`linear_w8a8` 融合反量化 + bias epilogue**（`csrc/ops/linear_w8a8.cu`）：CUTLASS 2.x `DefaultGemm`（int8 Tensor Core、
+  int32 精确累加）通过 `EpilogueWithVisitorFromExistingEpilogue` 接入自定义 `W8A8EpilogueVisitor`，在 GEMM epilogue
+  内直接完成 `fp32(acc) * (x_scale[m] * w_scale[n]) + bias[n]` 并单次舍入、4 元素向量写回；去掉 int32 中间张量分配与
+  独立 `DequantBiasKernel`（每层 GEMM 2 kernel + 2 分配 → 1 kernel + 1 分配，省掉 `M×N×4` 字节 int32 写回与重读）。
+  保留 `Small = 64x128x64` / `Large = 128x128x64` tile 选择与非对齐回退 kernel；`K == 0` 直接输出 bias / 0。
+- **decode 小 M dp4a GEMV**：`M <= 4`（`kGemvMaxM`）走 `LinearW8A8GemvKernel`（每 warp 2 个输出通道，16B 向量读
+  `w_q` / `x_q`，`__dp4a` 累加，warp shuffle 归约后 lane 0 反量化 + bias）；实测 `M = 8` 时 GEMV 47.8 µs 慢于 CUTLASS
+  33.9 µs，故阈值取 4。
+- **新增 3 个 norm 融合算子**（`csrc/ops/norm_quant.cu`）：
+  - `add_gemma_rmsnorm(x, residual, weight, eps) -> (residual_out, normed)`
+  - `gemma_rmsnorm_quant(x, weight, eps) -> (q, scale)`
+  - `add_gemma_rmsnorm_quant(x, residual, weight, eps) -> (residual_out, q, scale)`
+  - 单 block 一行，pass 1 累加平方和（三合一版同时写舍入后的 `residual_out`），`inv_rms` 后在输入 dtype 舍入值上
+    求 `max_abs`、`scale = max_abs / 127`，再量化写 int8；`H * sizeof(dtype) <= 47 KiB` 时用动态 shared memory
+    缓存行数据，超出时重算。输出与 `quantize_per_token(gemma_rmsnorm(...))` 逐位一致（含全零行 `scale = 0`、`q = 0`）。
+- tinyops benchmark（N=K=4096，RTX 3080 Ti）：`linear_w8a8` prefill bf16 M=4096 0.704 → 0.529 ms（195 → 260 TOPS，
+  int8 屋顶 93.5%），M=128 0.0444 → 0.0371 ms；decode M=1 0.0355 → 0.0247 ms（474 → 682 GB/s，torch 基线 9.1×），
+  M=4..64 0.031–0.035 ms；bf16 hidden=4096 rows=4096 三合一 norm 0.303 → 0.151 ms（2.0×，780 GB/s）。
+
+tinyinfer 接入：
+
+- `GemmaRMSNorm` 新增 `forward_add` / `forward_quant` / `forward_add_quant`，分别调用上述 3 个融合算子
+  （`forward` 保留给 q_norm / k_norm）；
+- `Qwen3_5DecoderLayer.forward(hidden_states, positions, cos_sin, forward_batch, residual=None) -> (mlp_out, residual)`：
+  按 `attn_quantized` / `mlp_quantized` 选择 `forward_add_quant`（W8A8）或 `forward_add`（bf16），返回未相加的
+  `(mlp_out, residual)`；W8A8 时把 `x_q / x_scale` 直接传给 attention / GDN 的 `forward_quantized`，不再重复量化；
+- `Qwen3_5ForCausalLM.forward`：逐层传递 `residual`，非末 PP stage 折叠 `residual + hidden_states`；末 stage
+  在 `lm_head` 量化时用 `norm.forward_add_quant` 直接产出 `(q, scale)` 交给 `ParallelLMHead.forward_quantized`，
+  否则用 `forward_add` 输出 normed；`ModelRunner` 识别 model 返回的 `(q, scale)` 走 `_lm_head_quantized`；
+- W8A8 decode 每步 norm 相关算子由 81 `gemma_rmsnorm` + 64 add + 97 `quantize_per_token` 降为
+  64 `add_gemma_rmsnorm_quant` + 1 `gemma_rmsnorm_quant` + 32 `quantize_per_token`（剩余 32 次为 attention `o_proj`
+  与 GDN `out_proj` 的输入量化，输入来自 sigmoid gate / gated norm，本期未融合）。
+
+实测（Qwen3.5-4B，真实文本 "The capital of France is"，贪心 24 token，RTX 3080 Ti）：
+
+| 配置 | 15.4 | M8.2 | 加速 |
+|---|---:|---:|---:|
+| bf16 eager | 14.35 ms/tok（69.7 tok/s） | 14.51 ms/tok（68.9 tok/s） | — |
+| bf16 CUDA Graph | 12.27 ms/tok（81.5 tok/s） | 12.25 ms/tok（81.6 tok/s） | — |
+| W8A8 现场量化 eager | 12.73 ms/tok（78.6 tok/s） | 11.37 ms/tok（87.9 tok/s） | 1.12× |
+| W8A8 现场量化 CUDA Graph | 9.20 ms/tok（108.7 tok/s） | 7.72 ms/tok（129.6 tok/s） | 1.19× |
+
+W8A8 每 decode step CPU 侧指标（eager，`torch.profiler`）：
+
+| 指标 | 15.4 | M8.2 | 降幅 |
+|---|---:|---:|---:|
+| `cudaLaunchKernel` / step | 692 | 433 | −37% |
+| `aten::empty` / step | 636 | 508 | −20% |
+| `aten::copy_` / step | 19 | 20 | — |
+| eager decode（ms/tok） | 12.73 | 11.37 | −11% |
+
+- 验证：tinyops `tests/test_linear_w8a8.py`（56）+ `tests/test_norm_quant.py`（156）= 212 passed；
+  tinyinfer `python -m pytest tests -q` → 46 passed（含真实 checkpoint W8A8 一致性 8 项）；
+  W8A8 CUDA Graph 与 eager 生成文本一致（" Paris.\nThe capital of France is Paris.…"）。
+- tinyops 文档/benchmark 更新：`docs/linear_w8a8/README.md`、`docs/add_gemma_rmsnorm/README.md`、
+  `docs/gemma_rmsnorm_quant/README.md`、`benchmark/linear_w8a8/*`、`benchmark/add_gemma_rmsnorm/*`。
+
+### 15.6 M8.3：paged KV 写入融合（8 层 full-attention 合并为单 kernel）
+
+tinyops：
+
+- **新增 `paged_kv_write(k_cache, v_cache, ks, vs, block_ids, offsets, layer_ids=None)`**（`csrc/ops/paged_kv_write.cu`）：
+  把多层 K/V 的 scatter 写入合并为一次 kernel 启动（K 与 V 同一 kernel）；16B 向量化（每线程同时拷贝 K/V 各一个
+  `uint4`，`head_dim` 不对齐时退化为逐元素路径），层指针/索引按值放进参数结构体（单次最多 32 层，超出分块），
+  无额外分配与 H2D 拷贝，支持非默认 stream 与 CUDA Graph。替代旧路径每层两次高级索引赋值
+  （`k_cache[block_ids, :, offsets, :] = k` / `v_cache[...] = v`，8 层共 16 次 `aten::index_put_`）。
+- **`attention_decode` 新增可选 `k_new` / `v_new`（`(B, Hk, D)`）**：给定时 cache 只保存 token `[0, seq_len - 1)`，
+  最后一个 token 直接由 `k_new` / `v_new` 提供（kernel 内 `j == seq_len - 1` 跳过 block 查表）。这样 decode
+  注意力不再要求“先把当前 token 写入 cache 再 attend”，KV 写入得以延迟到步末统一 flush；不传时行为与之前完全一致。
+- benchmark（8 层、Hk=2、D=128、block_size=16，RTX 3080 Ti）：bf16 T=1 0.0105 ms vs 逐层 torch scatter 0.464 ms
+  （44×），T=1024 0.0273 ms vs 0.349 ms（12.8×）；逐层调用融合算子 8 次为 0.063 ms（启动开销主导），
+  证明收益来自“单次启动”。
+
+tinyinfer：
+
+- `ForwardBatch` 新增 `pending_kv`；`Qwen3_5ForCausalLM.forward` 开始时置为空列表，layer 循环结束后（PP 非末
+  stage 在返回前同样执行）调用 `KVCachePool.flush_pending()` 用一次 `paged_kv_write` 写完全部 full-attention 层；
+- `PagedAttentionBackend.forward` 在 `pending_kv` 非空时把 `(layer_id, k, v)` 追加到列表（不再逐层写 cache），
+  并把 decode 行的 `k[:num_decode] / v[:num_decode]` 作为 `k_new / v_new` 传给 `attention_decode`；
+  若直接调用方未经过 model forward（`pending_kv is None`）仍走立即写入路径；
+- `KVCachePool.write` 改为调用单层 `paged_kv_write`（K/V 合并 1 kernel），保留给直接调用方；
+- 每 decode step：`aten::index_put_` 16 → 0，`tinyops::paged_kv_write` 1 次，`cudaLaunchKernel` 433 → 418（−15）。
+
+实测（Qwen3.5-4B，真实文本 "The capital of France is"，贪心 24 token，RTX 3080 Ti）：
+
+| 配置 | M8.2 | M8.3 |
+|---|---:|---:|
+| bf16 eager | 14.51 ms/tok（68.9 tok/s） | 14.35 ms/tok（69.7 tok/s） |
+| bf16 CUDA Graph | 12.25 ms/tok（81.6 tok/s） | 12.24 ms/tok（81.7 tok/s） |
+| W8A8 现场量化 eager | 11.37 ms/tok（87.9 tok/s） | 10.91 ms/tok（91.7 tok/s） |
+| W8A8 现场量化 CUDA Graph | 7.72 ms/tok（129.6 tok/s） | 7.72 ms/tok（129.6 tok/s） |
+
+- eager 提速 ~0.46 ms/tok（与 benchmark 中 16 次 `index_put_` 的 ~0.35–0.46 ms CPU 开销吻合）；CUDA Graph 下
+  启动开销本已被摊销，回放耗时持平（图内节点少 15 个）。
+- 验证：tinyops `tests/test_paged_kv_write.py`（75）+ `tests/test_attention_decode.py`（160，新增 `k_new/v_new`
+  49 项）= 235 passed；tinyinfer `python -m pytest tests -q` → 46 passed（含真实 checkpoint 前向/量化一致性、
+  CUDA Graph eager-vs-graph 一致性、调度器混合 batch）；W8A8 graph/eager 生成文本一致。
+- tinyops 文档/benchmark 更新：`docs/paged_kv_write/README.md`、`docs/attention_decode/README.md`、
+  `benchmark/paged_kv_write/*`、`README.md` 算子表。
+
+### 15.7 M8.4：降低 eager decode 的 `aten::empty` 分配与 kernel 启动
+
+目标：继续压缩 W8A8 eager decode 每步的 CPU 侧开销（上一轮 `cudaLaunchKernel` 418、`aten::empty` 508、
+`aten::empty_like` 176）。
+
+tinyops：
+
+- **残差原地更新**：`add_gemma_rmsnorm` / `add_gemma_rmsnorm_quant` 新增 `bool inplace=False`，为 true 时
+  `residual_out` 直接写回 `residual` 并返回同一张量（kernel 内逐元素先读后写，安全）；每步省 64 次残差分配。
+- **`rmsnorm_silu_mul_quant(x, gate, weight, eps) -> (q, scale)`**（`norm_quant.cu`）：GatedRMSNorm + per-token
+  量化融合。非 3-D 输入按行归一化+按行量化；**3-D `(T, G, D)` 输入**（GDN：`(T, num_v_heads, head_v_dim)`）
+  按头归一化、按 token 跨全部头共用 scale——每 block 一个 token，8 warp 按头并行，warp 归约 `inv_rms` 入 smem，
+  block 归约 `max_abs`，smem 缓存舍入后的 `y` 避免重算。替代 `rmsnorm_silu_mul` + `quantize_per_token`（24 层）。
+- **`sigmoid_gate_mul_quant(x, gate) -> (q, scale)`**（`quantize.cu`）：Sigmoid 输出门控 + per-token 量化融合，
+  替代 attention `o_proj` 前的 `sigmoid_gate_mul` + `quantize_per_token`（8 层）。
+- **`attention_decode`**：3 个 partial 张量（`partial_o/m/l`）合并为单个 `(num_splits, B, Hq, D+2)` 张量，
+  每步省 16 次分配。
+- **`linear_w8a8` 新增可选 `out`**：传入预分配连续输出张量时原地写入并返回，不再分配输出（`out_dtype=None`
+  时取 `out.dtype`）。
+
+tinyinfer：
+
+- `GemmaRMSNorm.forward_add` / `forward_add_quant` 新增 `inplace` 参数；decoder layer 与 final norm 全部用
+  `inplace=True`：残差流复用 embedding 输出缓冲区，32 层循环中 64 次残差相加零分配。
+- `Qwen3_5Attention`：`o_proj` 量化时走 `sigmoid_gate_mul_quant` + `RowParallelLinear.forward_quantized`；
+  `Qwen3_5GatedDeltaNet`：`out_proj` 量化时走 `RMSNormGated.forward_quant`（3-D 分组）+ `forward_quantized`；
+  每步 `quantize_per_token` 调用 32 → 0。
+- **decode 静态输出缓冲区复用**：`LinearBase.enable_out_reuse()` 按 `(shape, dtype, device)` 缓存输出张量，
+  `_apply_linear`（量化分支）/ `_apply_linear_quantized` 传入 `linear_w8a8(..., out=buf)`；`Qwen3_5ForCausalLM.__init__`
+  只对 `self.layers` 内的线性层开启（`lm_head` 输出返回给调用方，不复用）；GDN 合并 GEMM（`in_proj_qkvz + in_proj_ba`）
+  同样复用 `_merged_out_cache`。每步省 129 次输出分配，且 CUDA Graph 捕获前预热已建好缓冲、图内指针固定。
+
+实测（Qwen3.5-4B，真实文本 "The capital of France is"，贪心 24 token，RTX 3080 Ti）：
+
+| 指标（W8A8 eager decode step） | M8.3 | M8.4 |
+|---|---:|---:|
+| `cudaLaunchKernel` | 418 | **386** |
+| `aten::empty` | 508 | **364** |
+| `aten::empty_like` | 176 | **80** |
+| 总分配（empty + empty_like） | 684 | **444**（−35%） |
+| `aten::copy_` / `aten::clone` | 20 / 16 | 20 / 16 |
+
+| 配置 | M8.3 | M8.4 |
+|---|---:|---:|
+| bf16 eager / Graph | 14.35 / 12.24 ms/tok | 14.38 / 12.24 ms/tok（81.7 tok/s） |
+| W8A8 eager | 10.91 ms/tok（91.7 tok/s） | **10.2–11.3 ms/tok（90–98 tok/s，3×64 步实测）** |
+| W8A8 CUDA Graph | 7.72 ms/tok（129.6 tok/s） | **7.6–7.8 ms/tok（128–132 tok/s）** |
+
+- eager 为 CPU 侧瓶颈（Windows 调度噪声 ±1 ms），收益主要体现在确定性指标：每步少 32 次 kernel 启动、
+  少 240 次张量分配（其中 129 次线性层输出、64 次残差、48 次量化输出/scale 合并、16 次 partial 合并等）。
+- 验证：tinyops `test_norm_quant.py` 293、`test_sigmoid_gate_mul.py`（新增 `sigmoid_gate_mul_quant` 38 项）、
+  `test_linear_w8a8.py` 82（新增 `out=` 26 项）、`test_attention_decode.py` 160、`test_paged_kv_write.py` 75
+  全部通过；tinyinfer `python -m pytest tests -q` → 46 passed（含真实 checkpoint 前向、W8A8 一致性、
+  CUDA Graph、调度器混合 batch）；W8A8 graph/eager 生成文本一致。
+- tinyops 文档更新：`README.md`、`docs/linear_w8a8/README.md`、`docs/add_gemma_rmsnorm/README.md`、
+  `docs/gemma_rmsnorm_quant/README.md`、新增 `docs/rmsnorm_silu_mul_quant/README.md`、
+  `docs/sigmoid_gate_mul_quant/README.md`。
