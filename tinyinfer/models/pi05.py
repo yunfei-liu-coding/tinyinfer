@@ -403,21 +403,27 @@ class Pi05Model(BaseModel):
     def _suffix_embedding(self, noisy_actions: torch.Tensor, time: float) -> tuple[torch.Tensor, torch.Tensor]:
         """Embed actions and timestep; returns ``(tokens, adaRMS cond)``."""
         device = noisy_actions.device
-        # These two projections follow the JAX reference: float32 compute with
+        # These projections follow the JAX reference: float32 compute with
         # bfloat16 weights, then cast back to the model dtype.
-        tokens = torch.nn.functional.linear(
-            noisy_actions.float(), self.action_in_proj.weight.float(), self.action_in_proj.bias.float()
+        tokens = tinyops.linear(
+            noisy_actions.float().contiguous(),
+            self.action_in_proj.weight.float().contiguous(),
+            self.action_in_proj.bias.float().contiguous(),
         ).to(self.dtype)
         time_tensor = torch.tensor([time], dtype=torch.float32, device=device)
         time_emb = tinyops.sinusoidal_time_embed(time_tensor, self.config.suffix_hidden_size)
-        time_emb = torch.nn.functional.linear(
-            time_emb, self.time_mlp_in.weight.float(), self.time_mlp_in.bias.float()
+        time_emb = tinyops.linear(
+            time_emb.contiguous(),
+            self.time_mlp_in.weight.float().contiguous(),
+            self.time_mlp_in.bias.float().contiguous(),
         )
-        time_emb = torch.nn.functional.silu(time_emb)
-        time_emb = torch.nn.functional.linear(
-            time_emb, self.time_mlp_out.weight.float(), self.time_mlp_out.bias.float()
+        time_emb = tinyops.silu(time_emb.contiguous())
+        time_emb = tinyops.linear(
+            time_emb.contiguous(),
+            self.time_mlp_out.weight.float().contiguous(),
+            self.time_mlp_out.bias.float().contiguous(),
         )
-        time_emb = torch.nn.functional.silu(time_emb)
+        time_emb = tinyops.silu(time_emb.contiguous())
         return tokens, time_emb.to(self.dtype)
 
     def denoise_step(
