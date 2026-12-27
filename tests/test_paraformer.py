@@ -947,6 +947,7 @@ def test_paraformer_real_w8a8() -> None:
 
 def test_paraformer_real_matches_funasr_reference() -> None:
     _require_converted_real_checkpoint()
+    stubbed_librosa = False
     if "librosa" not in sys.modules:
         import types
 
@@ -954,6 +955,7 @@ def test_paraformer_real_matches_funasr_reference() -> None:
             import librosa  # noqa: F401
         except ImportError:
             sys.modules["librosa"] = types.ModuleType("librosa")
+            stubbed_librosa = True
     import yaml
 
     try:
@@ -961,6 +963,11 @@ def test_paraformer_real_matches_funasr_reference() -> None:
         from funasr.models.paraformer.model import Paraformer
     except Exception as exc:  # noqa: BLE001 - missing funasr runtime deps
         pytest.skip(f"FunASR reference unavailable: {type(exc).__name__}: {exc}")
+    finally:
+        # Leave sys.modules clean: later imports (e.g. diffusers) reject a
+        # stub module whose __spec__ is None.
+        if stubbed_librosa:
+            sys.modules.pop("librosa", None)
 
     from tinyinfer.audio.fbank import ParaformerFrontend, load_cmvn
     from tinyinfer.models.paraformer import ParaformerConfig, ParaformerModel
