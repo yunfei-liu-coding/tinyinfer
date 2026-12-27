@@ -645,3 +645,65 @@ tinyinfer：
 - tinyops 文档更新：`README.md`、`docs/linear_w8a8/README.md`、`docs/add_gemma_rmsnorm/README.md`、
   `docs/gemma_rmsnorm_quant/README.md`、新增 `docs/rmsnorm_silu_mul_quant/README.md`、
   `docs/sigmoid_gate_mul_quant/README.md`。
+
+## 16. PaddleOCR-VL OCR 支持（M9）
+
+本地 checkpoint：ModelScope `PaddlePaddle/PaddleOCR-VL`（0.9B）下载到 `D:\models\PaddleOCR-VL`
+（`model.safetensors` 1.92 GB，620 个张量）。参考实现为 checkpoint 自带 `modeling_paddleocr_vl.py`
+（HF `PaddleOCRVLForConditionalGeneration`，transformers 5.17 + `trust_remote_code`，需 `einops`）。
+模型与管线为元素级识别（OCR / 表格 / 公式 / 图表），不是整页版面流水线。
+
+### 16.1 架构与 tinyops 映射
+
+| 模块 | 计算 | 算子 |
+|---|---|---|
+| 视觉塔嵌入 | checkpoint 已 patchify 的 `(N, 3, 14, 14)` patch；Conv2d(3→1152, k=14, s=14) 等价为 588→1152 线性 + bias；学习 27×27 位置网格按 `image_grid_thw` 双线性插值到各图 `(h, w)`（`F.interpolate`，按 grid 缓存） | `linear`（`LinearBase`）、`F.interpolate` |
+| 视觉层 ×27 | hidden 1152，16 heads × 72，pre-LayerNorm（eps 1e-6，带 bias），q/k/v/out 带 bias；2-D 轴向 RoPE（`head_dim/2=36`，theta 10000，`rotate_half`，cos 布局 `[h18, w18]×2`）；非因果 varlen attention（每图一段 `cu_seqlens`）；MLP `gelu_tanh`（带 bias） | `layernorm`、`linear`、`apply_rope`、`attention_prefill(is_causal=False, cu_seqlens_q)`、`gelu_tanh` |
+| 投影（`mlp_AR`） | `LayerNorm(1152, eps=1e-5)` → 2×2 空间合并（`(t h p1 w p2) d -> (t h w) (p1 p2 d)`，4608）→ Linear + 精确 `gelu` + Linear → 1024 | `layernorm`、`linear`、`gelu` |
+| 文本解码器（ERNIE-4.5-0.3B）×18 | hidden 1024，16 query / 2 KV heads × 128，pre-RMSNorm（eps 1e-5），SwiGLU（`silu(gate)*up`，gate|up 合并投影），无 bias；3-D M-RoPE（theta 500000，`mrope_section=(16,24,24)`，Qwen2-VL 通道分块布局：通道 0–15 用 t、16–39 用 h、40–63 用 w，cos = `cat(emb, emb)`） | `rmsnorm`、`linear` / `MergedColumnParallelLinear`、`gated_activation("silu")`、`apply_rope`、`attention_prefill` |
+| 输出 | `lm_head` 1024→103424（无 bias，不共享 embedding） | `linear`（`LinearBase`，支持 `--quantization w8a8`） |
+
+要点：
+
+- 全部线性层（含视觉塔 27×6、投影 2、文本 18×4 + lm_head，共 247 个）为 `LinearBase`，`quantization="w8a8"` 现场量化可用；
+- 视觉塔 2-D RoPE 与文本 M-RoPE 都由 tinyinfer 计算 cos/sin 后交给 `tinyops.apply_rope`（在 fp32 中旋转后回写 dtype），
+  与 HF（bf16 下旋转）相比 logits 余弦 0.9997；
+- M-RoPE 与 tinyops `mrope_cos_sin`（Qwen3-VL/Qwen3.5 的交错布局）不同，PaddleOCR-VL 的 ERNIE 使用 Qwen2-VL 分块布局，
+  因此在 `PaddleOCRVLModel.mrope_cos_sin` 中按通道分块实现；
+- 视觉塔的 `packing_position_embedding` 与 `head.*`（多图池化头，前向不使用）在加载时校验后跳过，其余权重严格全量加载；
+- 视觉位置编码的插值在 fp32 计算后转回权重 dtype（HF 直接 bf16 插值），差异在位置嵌入层面可忽略。
+
+### 16.2 解码流程（`tinyinfer/ocr/paddleocr_vl.py`）
+
+1. 预处理：`AutoProcessor.from_pretrained(model_path, trust_remote_code=True)`（checkpoint 自带 `PaddleOCRImageProcessor`），
+   `apply_chat_template` 构造 `<|begin_of_sentence|>User: <|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>{prompt}\nAssistant: `，
+   并将占位符展开为 `(h/2)*(w/2)` 个 image token（id 100295）；`smart_resize` 后 patchify 成 `(N, 3, 14, 14)`；
+2. 3-D 位置 id（`build_mrope_position_ids`）：文本 token 按 1-D 递增；图像 token 取合并后的网格 `(t=0, h, w)` 索引接在
+   前置文本之后；图像后的文本从 `max + 1` 续接；`rope_delta = max_pos + 1 - prompt_len`；
+3. Prefill：视觉塔 + 投影 → `masked_scatter` 替换 image token 的 embedding → 18 层 causal ragged `attention_prefill`
+   （`cu_seqlens_q=[0, T]`），每层保存 `(k, v)`（`(S, kv_heads, head_dim)`），仅对最后一个 token 过 `lm_head`；
+4. 贪心解码：每步 `embedding` → 1-D 位置 `prompt_len + rope_delta + step` → 每层 `attention_prefill(is_causal=False, cu_seqlens_q=[0,1], cu_seqlens_k=[0,S])`
+   与拼接后的 KV cache → argmax，遇 `eos_token_id` 或 `max_new_tokens` 停止；
+5. 任务提示：`ocr` / `table` / `formula` / `chart`（对应 `OCR:` / `Table Recognition:` / `Formula Recognition:` / `Chart Recognition:`），
+   也可直接传 `prompt` 自定义。
+
+### 16.3 服务端（`tinyinfer/server/ocr_http.py` + `examples/run_ocr_server.py`）
+
+- `GET /health`、`GET /v1/models`、`POST /v1/ocr`（multipart：`file`、`model`、`task`、`prompt`、`max_new_tokens`、`response_format`）；
+- `response_format`：`json`（`{"text", "task", "prompt"}`）、`text`；图片 50 MB 上限；无效图片 / 未知 task / 未知 response_format 返回 400；
+- 推理加互斥锁；`examples/run_ocr_server.py` 参数：`--model-path`、`--host`、`--port`（默认 8782）、`--device`、`--dtype`、`--quantization`、`--served-model-name`。
+
+### 16.4 验证结果（真实 PaddleOCR-VL，3080 Ti 12GB，bf16）
+
+- 合成 tiny 模型（fp32，视觉 2 层 / 文本 2 层）：权重严格加载（缺 / 多均报错）、prefill + 单 token 增量与全序列 logits 误差 < 2e-4、
+  M-RoPE 位置 id 与 cos/sin 布局、视觉位置插值、W8A8 现场量化（24 层线性层）余弦 > 0.95；
+- 真实模型对照 HF 参考实现（同一 640×200 文本图 + `OCR:` 提示）：last-position logits 余弦 0.9997、top-5 一致、
+  贪心 20/20 token 完全一致；`test_ocr.py` 内断言余弦 > 0.99 且 12/12 token 一致；
+- 真实识别（PIL 渲染英文图片）：输出与输入文本一致（含 `The quick brown fox...`、`Invoice No. 2025-0042`、`Total: $128.50`），
+  贪心两次结果相同，`max_new_tokens` 生效；W8A8 文本与 bf16 一致（1280×900 大图上 W8A8 个别词更准确，如 `adipiscing`）；
+- 性能（3 次取最优，含视觉塔 prefill + 贪心解码）：
+  - bf16：640×200（34 token）0.28 s；1024×768（475 token）3.68 s；1280×900（662 token）5.49 s；权重 1.69 GiB，加载 5.4 s，峰值显存 1.87 GiB；
+  - W8A8：0.35 s / 3.96 s / 6.42 s；权重 0.95 GiB，加载 2.6 s，峰值显存 1.70 GiB（0.9B 模型解码为访存瓶颈，逐层量化开销使其略慢于 bf16）；
+- 服务端：`TestClient` 端到端（stub 校验参数与错误路径 + 真实权重识别 `Hello OCR 2025`）；
+- 测试：`tests/test_ocr.py` 13 项（配置解析 / M-RoPE 位置 id 与布局 / 严格权重加载与几何校验 / 增量解码等价 / 视觉位置插值 /
+  W8A8 / 图像输入转换 / HTTP 端到端 + 真实识别、HF 对照、W8A8 与真实服务），tinyinfer 全量 59 项通过。
