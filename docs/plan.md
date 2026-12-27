@@ -776,3 +776,112 @@ tinyinfer：
   - W8A8：权重 0.20 GiB、加载 0.41 s；5.55 s 音频 52.5 ms（106× 实时）；28.5 s 音频 146.4 ms（195× 实时）；
 - 测试：`tests/test_paraformer.py` 22 项（前端 5 / 转换 2 / 模型 6 / 转写器与服务 3 / 真实 checkpoint 4 /
   与 FunASR 对照 1 等），W8A8 输出文本与 bf16 一致；tinyinfer 全量 81 项通过。
+
+## 18. TTS 语音合成支持（M11）
+
+目标：在 tinyinfer 内实现两种技术路线的零样本声音克隆 TTS（参考音频 + 参考文本），复用现有
+`LinearBase` / W8A8 现场量化与 FastAPI 服务约定：
+
+- **F5-TTS**（`F5TTS_v1_Base`）：非自回归 flow matching DiT + ConvNeXt-V2 文本编码器 + Vocos mel 声码器，
+  32 步 Euler / CFG 采样；中文前端为 jieba 分词 + pypinyin TONE3（tone sandhi）；
+- **CosyVoice2-0.5B**：自回归 Qwen2.5-0.5B 语音 token LM（RAS 核采样）+ 语音 tokenizer v2 + CAM++ 说话人编码 +
+  causal conformer flow matching（10 步 CFG Euler）+ HiFTNet 声码器，中英混合文本按句切分。
+
+本地 checkpoint：F5-TTS 来自 HF `SWivid/F5-TTS`（`F5TTS_v1_Base/model_1250000.safetensors` 1.3 GB、
+`vocab.txt` 2545 行）与 `charactr/vocos-mel-24khz`（`config.yaml` + `pytorch_model.bin`），转换后位于
+`D:\models\F5-TTS-tinyinfer`；CosyVoice2 来自 ModelScope `iic/CosyVoice2-0.5B`（`llm.pt` / `flow.pt` / `hift.pt` /
+`speech_tokenizer_v2.onnx` / `campplus.onnx` / `CosyVoice-BlankEN/`），转换后位于 `D:\models\CosyVoice2-tinyinfer`。
+参考实现为 `_ref` 下的官方 F5-TTS / CosyVoice 源码、`matcha` / `s3tokenizer` 源码与 transformers 的
+`Qwen2ForCausalLM`（仅开发期对照，非 tinyinfer 依赖；F5 中文前端额外需要 `pypinyin==0.54.0`）。
+
+### 18.1 F5-TTS（`tinyinfer/models/f5_tts.py` + `vocos.py`）
+
+| 模块 | 计算 | 算子 |
+|---|---|---|
+| `TextEmbedding` | 字符/拼音 embedding + 正弦位置编码 + `conv_layers` 个 ConvNeXt-V2 block（depthwise conv k7 + LN + GRN），padding 位置清零 | `LinearBase`、深度卷积、`layernorm` |
+| `InputEmbedding` | `cat(x_t, cond, text)` → Linear(mel*2+text_dim → dim) + `ConvPositionEmbedding`（k31 深度卷积×2 + Mish） | `LinearBase`、深度卷积 |
+| `DiT` 22 层 | AdaLN-zero 6 路调制（attn / ff）+ RoPE（x-transformers 布局：`inv_freq` fp32、成对复制 + rotate_half）+ GELU(tanh) FFN | `layernorm`、`linear`、`attention` |
+| `DiT` 输出 | 末层 AdaLN + Linear(dim → mel_dim) 预测速度场 | `layernorm`、`linear` |
+| 采样 | EPSS 剪枝时间表（`get_epss_timesteps`）、sway coef −1、32 步 Euler、CFG 2.0（batch 2 打包，`drop_text` 用 token 0 的 embedding + 位置编码 + 文本卷积块而非全零） | torch |
+| `VocosModel` | ConvNeXt backbone（embed Conv1d k7 + 8 blocks + final LN）+ ISTFTHead（Linear(dim → n_fft+2) → mag clamp ≤ 1e2 / phase → `torch.istft` center=True） | `LinearBase`、conv、istft |
+| Vocos 前端 | `torch.stft(1024, hop 256, center=True reflect).abs() @ fb(513,100)` → clamp 1e-5 → log | torch |
+
+要点：
+
+- 张量名与官方 checkpoint 完全一致（转换时去掉 `ema_model.`，只保留 `transformer.*` 浮点张量）；Vocos 权重、
+  mel 滤波器组（`feature_extractor.mel_spec.mel_scale.fb`）、STFT/iSTFT 窗作为 buffer 随 `vocos/model.safetensors`
+  分发（`VocosModel` 做别名映射）；`load_weights` 均为严格全量加载；
+- 线性层全部是 `LinearBase`（W8A8 现场量化 167 个）；
+- 管线（`tinyinfer/audio/f5tts_synthesizer.py`）：参考音频 RMS < 0.1 时归一化到 0.1 并记录原 RMS、重采样 24 kHz、
+  参考文本补齐句末标点；生成帧数 `duration = ref_frames + int(ref_frames / ref_text_bytes * gen_bytes / local_speed)`
+  （< 10 字节的短句语速 × 0.3）；文本按 UTF-8 字节数 `max_chars = int(ref_bytes / ref_duration * (30 - ref_duration) * speed)`
+  切句，段间 0.15 s 交叉淡入淡出，输出后恢复原 RMS；
+- `tools/convert_f5tts_checkpoint.py` 输出 `model.safetensors`、`vocos/model.safetensors`、`vocab.txt`、`config.json`。
+
+### 18.2 CosyVoice2（`qwen2.py` / `s3tokenizer.py` / `campplus.py` / `cosyvoice2_flow.py` / `hift.py`）
+
+| 模块 | 计算 | 算子 |
+|---|---|---|
+| `SpeechTokenizerV2` | whisper log-mel（128 mel / 16 kHz / n_fft 400 / hop 160，补零到 30 s）→ conv1/conv2（128→1280, k3 s2）+ 6 层 ResidualAttentionBlock（FSMN 深度卷积 k31 + 部分 RoPE 64 维 + 20 头 MHA + FFN）+ FSQ（8 维 tanh 量化 3^8=6561） | `LinearBase`、conv、FSMN 卷积、`attention_prefill` |
+| `CAMPPlus` | kaldi fbank（80 mel、povey 窗、×32768、去均值）→ FCM（2D conv 残差×4）→ xvector TDNN（3 段 CAM dense block：12/24/16 层 + transit 投影）→ mean+std 统计 → 192 维说话人向量 | conv、BN、`LinearBase` |
+| `CosyVoice2LM` | Qwen2.5-0.5B（24 层、hidden 896、14/2 头 GQA、head_dim 64、RoPE θ=1e6）+ `[sos, prompt_text, text, task_id, prompt_speech]` 输入 + `llm_decoder`（896→6564）；RAS 核采样（top_p 0.8 / top_k 25，重复回退全词表；前 `min_len = 2×gen_text_len` 步屏蔽 eos） | `RMSNorm`、`LinearBase`、因果 attention + 增量 KV cache |
+| `CosyVoice2Flow` encoder | token embedding（6561×512）→ Linear+LN → 相对位置编码（`x·√d`，ESPnet 正弦表）→ lookahead 卷积（k4/k3）→ 6 层 Conformer（rel-pos MHA 8 头 + SiLU FFN 2048）→ 2× 最近邻上采样 + conv k5 → 4 层 Conformer → LayerNorm → Linear(512→80) | `LinearBase`、rel-pos 注意力、conv |
+| `CosyVoice2Flow` CFM | `CausalConditionalDecoder`（in 320 = x+mu+spks+cond；CausalResnetBlock1D（左 pad k−1 + LN + Mish）+ 4 层 diffusers 自注意力 block（GELU FFN 1024）；1 down + 12 mid + 1 up，通道 256）+ 余弦时间表 10 步 Euler + CFG 0.7（batch 2）+ 固定 `rand_noise`（seed 0，(1,80,15000)） | `LinearBase`、causal conv、SDPA |
+| `HiFTGenerator` | `ConvRNNF0Predictor`（5 层 conv+ELU）→ 上采样 480× → `SineGen2`（9 次谐波 + 随机初相/噪声）→ `l_linear`+tanh 融合；解码 ConvTranspose ×8/×5/×3 与源 STFT 下采样支路相加 + Snake ResBlock（k=3/7/11，dilations 1/3/5）+ 幅度/相位头 + 16 点 iSTFT（hop 4） | conv、Snake、stft/istft |
+
+要点：
+
+- 张量名与官方 `llm.pt` / `flow.pt` / `hift.pt` 对齐：LLM 去掉 `llm.model.model.` 前缀并丢弃训练用 `lm_head`；
+  HiFT 的 weight-norm 在转换时按 `g * v / ||v||` 折叠为普通 `weight`，并写入 `stft_window`；flow 追加 `rand_noise`；
+- `speech_tokenizer_v2.onnx` / `campplus.onnx` 由转换脚本直接抽取 initializer（含 LayerNormalization 的通用命名权重、
+  `quantizer._codebook` 改名、`num_batches_tracked` 缺失容忍）写入 safetensors；tokenizer 文件从 `CosyVoice-BlankEN/`
+  复制到 `tokenizer/`，运行时按官方 `CosyVoice2Tokenizer` 追加 special token；
+- 说话人向量先 `F.normalize` 再经 `spk_embed_affine_layer`（192→80）；`token_len = min(mel_frames // 2, token_count)`，
+  prompt mel 取前 `2 × token_len` 帧；flow 条件 `cond = [prompt_feat, 0…]`，输出取 `mel[:, :, prompt_frames:]`；
+  `speed != 1.0` 时对 mel 做线性插值 `int(T / speed)` 再声码化；
+- 文本前端：中文标点清理（去空白/角标/括号、`.`→`。`、句尾逗号→`。`）后按 ≤80 token 分句（短于 20 token 的尾句合并），
+  英文数字转英文单词；参考文本 `split=False` 只做规范化不切句；
+- 线性层（LM）使用 `LinearBase`（W8A8 现场量化 169 个）；flow / HiFT / 说话人编码器 / tokenizer 保持浮点（HiFT 固定 fp32）；
+- `tools/convert_cosyvoice2_checkpoint.py` 输出 `llm/`、`flow/`、`hift/`、`speech_tokenizer/`、`campplus/` 五个
+  safetensors 子目录 + `tokenizer/` + `config.json`。
+
+### 18.3 服务端（`tinyinfer/server/tts_http.py` + `examples/run_tts_server.py`）
+
+- `POST /v1/audio/speech`（JSON：`input`、`voice`、`response_format` wav/pcm、`speed`、`seed`、`model`），
+  `GET /v1/audio/voices`、`GET /v1/models`、`GET /health`；合成器挂在 `app.state`，`threading.Lock` 串行化 GPU 调用；
+  未知音色 / 空文本 / 非法格式 / `speed <= 0` 返回 400；
+- `examples/run_tts_server.py --backend f5|cosyvoice2`，支持 `--dtype`、`--quantization w8a8`、`--ref-audio/--ref-text`、
+  `--steps`（F5），默认端口 8784。
+
+### 18.4 验证结果（真实 checkpoint）
+
+F5-TTS（与 `_ref/F5-TTS` 官方实现对照，同一随机输入 / 权重，CPU fp32）：
+
+- DiT 前向最大误差 1.1e-5、CFG（batch 2）9.5e-6、完整 32 步采样 3.5e-4（余弦 1.0）；
+- 端到端 fp32 管线 vs 官方 CFM + Vocos 波形最大误差 4.15e-3（余弦 1.0，长度一致 132352 采样点）；
+- 中文合成（参考 `basic_ref_zh.wav`）经 Paraformer 识别为 "欢迎使用语音合成系统今天天气很好"。
+
+CosyVoice2（与官方 `_ref/CosyVoice` 源码 / onnxruntime / transformers 对照）：
+
+- SpeechTokenizerV2：mel 滤波器组与 s3tokenizer 资产误差 3.7e-9，token 919/919 与 onnxruntime 完全一致；
+- CAM++：说话人向量与 onnxruntime 余弦 0.999999（最大误差 4.3e-3）；
+- flow encoder：最大误差 1.4e-6（官方 `UpsampleConformerEncoder`）；decoder estimator：与官方
+  `flow.decoder.estimator.fp32.onnx` 最大误差 4.5e-5（CPU fp32）；CFM 求解循环与官方 0 误差且 `rand_noise` 一致；
+- HiFT：f0 最大误差 3e-4，源信号 1.3e-5，波形最大误差 2.4e-3（均值 8e-5，余弦 0.999999，同 seed 随机相位）；
+- Qwen2.5-0.5B：隐藏态与 transformers `Qwen2ForCausalLM` 最大误差 1.3e-5，增量 KV cache 与整段前向 9e-6，
+  同 seed 生成 320 个语音 token 与官方采样循环（HF logits + 官方 RAS 采样）完全一致；
+- 端到端 bf16 合成 "你好，欢迎使用语音合成系统。今天的天气非常好。" 经 Paraformer 识别为
+  "你好欢迎使用语音合成系统今天的天气非常好"；W8A8 同样识别正确。
+
+性能（3080 Ti 12GB，bf16，3 次取最优，含前端 / 采样 / 声码器，参考音色约 7 s）：
+
+| 后端 | 权重显存 / 加载 | 音频时长 | bf16 耗时（RTF） | W8A8 耗时（RTF） |
+|---|---|---|---|---|
+| F5-TTS Base | 0.77 GiB / 1.4 s（W8A8 0.46 GiB / 2.4 s） | 9.1 s | 1.88 s（0.21） | 1.69 s（0.19） |
+| CosyVoice2-0.5B | 1.90 GiB / 7.6 s（W8A8 1.53 GiB / 8.9 s） | 10.2 s / 8.2 s | 2.82 s（0.28） | 2.78 s（0.34） |
+
+- CosyVoice2 bf16 耗时分解：LLM 自回归采样 2.56 s（约 91%）、flow 10 步 CFG 0.20 s、HiFT 声码器 0.03 s；
+  W8A8 主要降低显存（1.90 → 1.53 GiB），0.5B LM 小矩阵上 int8 反量化开销使 RTF 略升（0.28 → 0.34）；
+- F5-TTS W8A8 显存 0.77 → 0.46 GiB 且略快（RTF 0.21 → 0.19）；
+- 测试：`tests/test_f5_tts.py` 12 项、`tests/test_cosyvoice2.py` 12 项（前端 / tiny 模型 / 转换 / 管线 / HTTP 服务 /
+  真实 checkpoint 与官方或 ONNX 对照 / W8A8），tinyinfer 全量 105 项通过。

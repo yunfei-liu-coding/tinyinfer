@@ -52,8 +52,8 @@ def resample_audio(audio: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarra
     return (out / norm).astype(np.float32)
 
 
-def decode_wav_bytes(raw: bytes) -> tuple[np.ndarray, int]:
-    """Decode PCM WAV bytes into mono float32 audio resampled to 16 kHz."""
+def decode_wav_bytes(raw: bytes, target_rate: int | None = SAMPLE_RATE) -> tuple[np.ndarray, int]:
+    """Decode PCM WAV bytes into mono float32 audio (resampled to ``target_rate`` when given)."""
     if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
         raise ValueError("only WAV audio is supported")
     try:
@@ -84,9 +84,9 @@ def decode_wav_bytes(raw: bytes) -> tuple[np.ndarray, int]:
     if channels > 1:
         samples = samples.reshape(-1, channels).mean(axis=1)
     audio = np.ascontiguousarray(samples, dtype=np.float32)
-    if rate != SAMPLE_RATE:
-        audio = resample_audio(audio, rate, SAMPLE_RATE)
-        rate = SAMPLE_RATE
+    if target_rate is not None and rate != target_rate:
+        audio = resample_audio(audio, rate, target_rate)
+        rate = target_rate
     return audio, rate
 
 
