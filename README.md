@@ -1,6 +1,6 @@
 # tinyinfer
 
-一个小型推理框架（仅服务端），参考 SGLang 的模块划分但大幅裁剪：支持文本、VLA、语音、OCR 与图像生成模型的推理及 OpenAI 兼容服务，全部算子来自同目录的 [tinyops](../tinyops)。
+一个可以部署在自己电脑上的推理框架，参考 SGLang 的模块划分但大幅裁剪：支持文本、VLA、语音、OCR 与图像生成模型的推理及 OpenAI 兼容服务，全部算子来自 [tinyops](https://github.com/yunfei-liu-coding/tinyops)。
 
 ## 特性
 
@@ -40,7 +40,7 @@
 Python ≥ 3.10、PyTorch、CUDA（tinyops 首次调用会编译 CUDA 扩展，需要 nvcc + MSVC）；依赖 `torch`、`safetensors`、`transformers`、`fastapi`、`uvicorn`、`numpy`、`python-multipart`。中文 TTS 前端（F5-TTS 拼音化）另需 `pypinyin`（建议 0.54.x），可选 `jieba` / `rjieba` 分词。
 
 ```bash
-pip install -e ../tinyops      # 同级目录的 tinyops（不发布到 PyPI）
+pip install git+https://github.com/yunfei-liu-coding/tinyops.git   # tinyops（不发布到 PyPI，从 GitHub 安装）
 pip install -e .
 ```
 
@@ -320,5 +320,5 @@ tinyinfer/
 ## 文档与 License
 
 - [docs/plan.md](docs/plan.md)：范围、架构事实、模块划分、里程碑 M0–M12、pi0.5 / W8A8 / Whisper / Paraformer / F5-TTS / CosyVoice2 / CUDA Graph / OCR / 图像生成 细节
-- [../tinyops/README.md](../tinyops/README.md)：算子库接口与语义
+- [tinyops/README.md](https://github.com/yunfei-liu-coding/tinyops/blob/main/README.md)：算子库接口与语义
 - [Apache-2.0](LICENSE) © 2026 yunfei-liu-coding
