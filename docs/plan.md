@@ -981,3 +981,152 @@ CosyVoice2（与官方 `_ref/CosyVoice` 源码 / onnxruntime / transformers 对�
 - 测试：`tests/test_qwen_image.py` 14 项（tiny DiT / 文本塔 / VAE 与 diffusers、transformers 对照、W8A8 现场
   量化、转换器、合成器、HTTP 服务；真实 checkpoint 的 VAE / 文本塔 / DiT 切片与整模型 / 全量加载 /
   W8A8 精度 / 合成器与服务），tinyinfer 全量 119 项通过。
+
+## 20. MoE / 线性注意力混合文本模型支持（M13）
+
+目标：在 tinyinfer 内实现 Qwen4-35B-A3B（`model_type=qwen4_moe_text`）文本模型结构，直接加载 msModelSlim
+导出的 W4A8 预量化 checkpoint（14 个 shard，48.9 GB），在本机两张显卡（RTX 3080 Ti 12GB + RTX 5070 Ti
+16GB）上按层切分跑通真实生成。范围为纯文本单序列推理 + 示例 CLI：
+
+- **不做**：视觉塔（`model.visual.*`）、MTP 头（`mtp.*`）、QSA 稀疏索引器（见下）、OpenAI 兼容服务与
+  continuous batching（只提供 `examples/run_qwen4.py` 单请求贪心/采样示例）。
+
+本地 checkpoint：`D:\models\Qwen4-35B-A3B-w4a8`（ModelScope `Eco-Tech/Qwen4-35B-A3B-w4a8`，
+`quant_model_weights-00001..00014.safetensors` + `quant_model_weights.safetensors.index.json`；
+`model.language_model.*` + `lm_head.*`，不含 PLE 表的语言权重约 21.2 GB，PLE n-gram 表 23.0 GB int8；
+视觉塔 0.89 GB 与 MTP 1.72 GB 在 checkpoint 中但不加载）。参考实现为 transformers 5.17 的
+`Qwen4ExpForCausalLM` / `Qwen4ExpTextConfig`（仅开发期对照，非 tinyinfer 依赖）。
+
+### 20.1 模型结构（`tinyinfer/models/qwen4.py`）
+
+架构事实（`config.json` 的 `text_config`）：hidden 2048、40 层（30 层 GatedDeltaNet + 10 层全注意力，
+每 4 层一次，索引 3, 7, …, 39）、vocab 248320、RMSNorm eps 1e-6（Gemma 风格 `(1+w)`、fp32）、无 final
+norm（末尾是 `hyper_connection_mixer` + `lm_head`）、RoPE 部分旋转（`partial_rotary_factor=0.25` →
+旋转维 64，θ=1e7，half-repeat 布局）。
+
+| 模块 | 计算 | 算子 |
+|---|---|---|
+| 嵌入 | `embed_tokens`（248320×2048 bf16） | `embedding` |
+| mHC（`Qwen4HyperConnection`） | 4 条残差流（`hc_count=4`，宽 2048）；每个子层前 Gemma RMSNorm + 低秩（256）输入混合，子层后门控写回 + 可选归一化 | `fused_hc_mix`（norm + mix 融合）、`hc_mix`、`hc_combine`、`hc_combine_norm` |
+| GDN（`Qwen4GDN`） | `in_proj_qkv` 8192（2×2048+4096）、`in_proj_z` 4096、`in_proj_a/b` 32、depthwise conv1d（k=4，silu）、16 k-heads × 128 / 32 v-heads × 128、`A_log` / `dt_bias`；输出 RMSNorm + **sigmoid** 门控 | `causal_conv` / `causal_conv_decode`、`attention_gdn`（`use_qk_l2norm=True`）、`rmsnorm` + `sigmoid_gate_mul` |
+| 全注意力（`Qwen4Attention`） | 16 头 × 256（`q_proj` 8192，每头 `[q256 \| gate256]`，int8 W8A8）、2 KV 头 × 256（int8 W8A8）、`o_proj` 4096→2048（bf16）、Gemma q/k norm、sigmoid 输出门控；paged KV cache（block 64） | `fused_qk_gemma_rmsnorm_rope_gate`（q/k Gemma norm + 部分 RoPE + gate 拆分融合）、`attention_prefill`（因果）/ `attention_decode`、`sigmoid_gate_mul`、`quantize_per_token`、`linear_w8a8` |
+| MoE（`Qwen4MoE`） | router bf16（256×2048）→ `topk_softmax(8, normalize)`；256 个 int4 路由专家（中间维 512，W4A8）+ 1 个 bf16 共享专家 + sigmoid 共享门；T=1 decode 用静态 block layout（每槽一个 16 行 block，跳过 `moe_align_block_size`） | `router_gemv`、`topk_softmax`、`moe_align_block_size`（prefill）、`moe_permute_quant`、`grouped_gemm_w4a8`、`silu_and_mul_quant`、`moe_sum_reduce`、`silu_and_mul`、`shared_expert_gate` |
+| PLE（`Qwen4PLE`，第 2 层，一索引） | 3-gram × 16 头（`(ngram_size-1)*heads_per_ngram`）哈希 id（splitmix64 + 每头素数词表，base 1e7，总计 160,003,086，pad 到 512 → 160,003,584 = 128 shard × 1,250,028 行）；按行 gather int8 表 × group-32 scale → `key_proj` / `value_proj` → 门控 `qwen4_gate_reduce` → dilated short conv（k=4、dilation=3、state_len=9、silu）→ 注入 4 条残差流 | `qwen4_ngram_hash`、`qwen4_gate_reduce`、`short_conv_varlen` |
+| 输出 | `hyper_connection_mixer`（`use_combine=False`：只做低秩混合 + 归一化）→ `lm_head`（bf16，248320×2048） | `hc_mix`、`linear` |
+| QSA 索引器 | 全注意力层的 block top-k 稀疏选择；`seq_len ≤ 2051`（`block_topk=512` × `compress_ratio=4` + 3）时 dense 因果注意力与稀疏选择完全等价，超过直接 `ValueError`（稀疏路径未实现） | — |
+
+要点：
+
+- 权重格式（msModelSlim W4A8）：全注意力 q/k/v 投影为 int8 + fp32 per-output-channel `weight_scale`；
+  `o_proj`、共享专家 gate/up/down、GDN、PLE `key_proj` / `value_proj`、mHC、router、各 norm、
+  `embed_tokens`、`lm_head` 为 bf16；路由专家为逐专家 int4（`(N // 2, K)` int8，低 nibble 为偶输出通道、
+  高 nibble 为奇输出通道，二进制补码 −8..7）+ fp32 per-channel `weight_scale`；PLE 表为 128 个
+  `shard_{i}.weight`（int8 `[1250028, 128]`）+ `shard_{i}.scale`（fp32 `[1250028, 4]`，每 32 列一个
+  scale）。checkpoint 里 int4/int8 张量附带的 `weight_offset`（对称量化恒为 0）与 `scale_bias`（AWQ 平滑
+  元数据）不参与推理，加载时跳过。
+- 反量化约定（对官方 bf16 `Qwen/Qwen4-35B-A3B` 做 range 读取核对，见 20.4）：dense int8 与 PLE 表为
+  `q * scale`（**不乘** 127/7）；PLE 为 `w.reshape(rows, 4, 32) * scale[:, :, None]`；int4 专家为
+  `q * scale`（同样不乘 127/7）；`embed_tokens` / `lm_head` 与官方 bf16 逐位相同。up/down 专家的 AWQ
+  up-down 平滑因子已烘进权重（up 按输出通道乘 s、down 按输入通道除 s，实测行/列回归比值互为倒数），
+  推理时无需再乘。
+- 路由专家在加载时重打包为 tinyops AWQ int4：`repack_expert_int4_to_awq` 把有符号 nibble 平移到
+  AWQ 区间（`q_awq = q + 8`，即 `nibble ^ 8`），per-channel scale 原样保留（AWQ 对称反量化是
+  `(q' - 8) * scale`，不能再乘 127/7），输出 int32 `(E, K, N//8)`；
+  加载器按 (层, 投影) 把同一 shard 内的专家分组、每 32 个专家一批重打包，gate / up 分别写入
+  `gate_up_qweight` 的 N 维两半，零点固定 8（`0x88888888`），走 `grouped_gemm_w4a8`；未量化路径
+  （tiny 测试）直接用 `fused_experts`。
+- PLE 表不进显存也不整表读入内存：`NgramHostTable` 对 128 个 shard 的权重与 scale 建 numpy
+  memmap，按需按行 gather（`id // rows_per_shard` 定位 shard），组内 scale 在 CPU 上展开，fp32 结果再搬到 GPU。
+- 权重加载入口 `load_qwen4_checkpoint(model, model_path)`：从 `*.safetensors.index.json` 取 shard 列表，
+  流式遍历 shard，跳过 `mtp.*` / `model.visual.*` / `self_attn.indexer.*` / `*.weight_offset` /
+  `*.scale_bias` / PLE shard 张量，按层分发到各子模块；`load_float_state_dict` 用于 tiny fp32 测试
+  （与 HF `Qwen4ExpForCausalLM` 的 state dict 对齐，忽略 indexer / rotary_emb）。
+
+### 20.2 状态与多卡切分
+
+- 状态对象 `Qwen4State` 持有每层状态：GDN 层 `_GDNState`（recurrent state `(1, HV, Dv, Dk)` fp32 +
+  conv state `(1, 8192, 3)`），全注意力层 `_FullAttnState`（paged KV cache，block 64，`write` 直接
+  按 flat view 索引写入），PLE `_PLEState`（conv state `(2, 8192, 9)`，slot 0 保留、用 slot 1；历史
+  context 初始填 eos=248044，保留在宿主机 CPU 上；预分配 decode 用的 `short_conv_varlen` 索引张量），
+  以及 `seq_len`。
+- 按显存自动切分：`_plan_layer_devices()` 估算每层权重字节（int4 专家按 `params/2`、bf16 张量按 2 字节等），
+  对 2 卡枚举切分点，最小化 `max(mem0 / (cap0 - 2 GiB), mem1 / (cap1 - 2 GiB))`（embed 算在首卡、mixer +
+  lm_head 算在末卡）；本机 3080 Ti 12GB 拿 16 层 + embed，5070 Ti 16GB 拿 24 层 + mixer + lm_head。
+  设备边界处把 hidden / 4 条残差流搬过去；每卡一个 `RotaryEmbedding`，初始化时把 fp32
+  `[cos(rot/2) | sin(rot/2)]` 合并缓存预建到 `max_dense_tokens`（2051）供融合 QK 算子使用。
+- `forward(input_ids, state, logits_to_keep)` 支持 prefill 与单 token decode（`T=1` 走 decode 路径），
+  `generate(...)` 为贪心 / top-k / top-p 采样循环（可带 `seed`）。
+- decode 延迟优化（`generate` 贪心路径）：
+  - 每个 `forward` 只做一次 `ids` / `positions` 搬运与每设备缓存（原先每层各搬一次），rotary 缓存
+    静态查表不再有 `positions.max().item()` 的 GPU 同步；
+  - PLE 的 n-gram 哈希改在 CPU 上用 `qwen4_ngram_hash` 的 CPU 路径计算，直接在宿主机 mmap 上 gather，
+    经 pinned buffer 异步 H2D 进显存，避免了 `ids.cpu()` 的设备同步，并可与前面层的 GPU 计算重叠；
+  - 全注意力用 `fused_qk_gemma_rmsnorm_rope_gate`，mHC 用 `fused_hc_mix`，去掉中间张量与多次拷贝；
+  - 贪心采样在设备上 `torch.argmax`，不再把 248k logits 拷回 CPU；
+  - `_Qwen4DecodeGraph`：贪心 decode 把每个设备分组（embed + 各层 + mixer + lm_head + argmax）捕获为
+    一个 CUDA Graph（预热用临时 `Qwen4State`，不污染真实状态），每步只更新 token / position /
+    `seq_lens` / PLE 嵌入缓冲并 replay，设备间用事件排序后拷贝 hidden。
+
+### 20.3 示例（`examples/run_qwen4.py`）
+
+```bash
+python examples/run_qwen4.py --prompt "用一句话介绍杭州。" --max-new-tokens 128
+```
+
+参数：`--model-path`（默认 `D:\models\Qwen4-35B-A3B-w4a8`）、`--devices cuda:0,cuda:1`、`--prompt`、
+`--system`、`--raw-prompt`（不走 chat template）、`--reasoning-effort off|low|high|xhigh`（默认 `low`，
+tokenizer 的 chat template 默认 `high`；`preserve_thinking=True`）、`--max-new-tokens`、`--temperature`、
+`--top-k`、`--top-p`、`--seed`、`--verbose`。tokenizer 优先从 `tokenizer-compat/` 子目录加载；
+EOS 取 `generation_config.json` 的 `[248046, 248044]`；结束打印生成文本、tok/s 与各卡显存。
+
+### 20.4 验证结果（真实 checkpoint）
+
+- tiny fp32 模型（hidden 64、4 层、2/4 heads、4 experts top-2、hc 4/16、PLE 2 头）与 transformers
+  `Qwen4ExpForCausalLM` 对照：prefill logits 最大误差 < 2e-3、余弦 > 0.9999；带 eos 的 prompt 连续 4 步
+  cached decode 逐 token 一致；增量 decode vs 全量重算一致；`generate` 一致；PLE 哈希参数
+  （multipliers / 每头词表大小与偏移）与 HF 参考函数逐项相等；int4 重打包与参考反量化逐位相等；
+  `seq_len > max_dense_tokens` 抛 `ValueError`。
+- 量化格式核对（对官方 bf16 `Qwen/Qwen4-35B-A3B` 的 safetensors 做 range 读取比对）：lm_head / q_proj /
+  shared gate_proj / PLE shard 0 的 int8 行按 `q * scale` 反量化后余弦 ≥ 0.9997、相对误差 0.6%–2.0%
+  （乘 127/7 会偏 17 倍）；`embed_tokens` / `lm_head` 与官方 bf16 逐位相同；
+  路由专家 int4 按 `q * scale` 反量化与官方 bf16 相对误差 0.7%–0.9%、余弦 1.0（4 个不同专家 id）；
+  W8A8 线性层 `quantize_per_token` + `linear_w8a8` 与 `x @ dequant.T` 相对误差 0.8%。
+- 路由专家整链参考测试（真实维度 E=16、K=2048、中间维 512、top-8，随机 int4 权重与 scale）：
+  `repack_expert_int4_to_awq` → `moe_permute_quant` / `moe_align_block_size` → `grouped_gemm_w4a8`
+  → `silu_and_mul_quant` → `grouped_gemm_w4a8` → `moe_sum_reduce` 与 torch 反量化参考 matmul 的相对误差
+  M=1 / 8 / 40 均为 2.5%–2.7%（int8 激活量化误差量级）。修复前该测试误差约 6500 倍，根因是
+  `repack_expert_int4_to_awq` 多乘了 `127/7`：tinyops AWQ 对称反量化是 `(q' - 8) * scale`
+  （`quantize_awq_weight` 用 `scale = max_abs / 7`），per-channel scale 应与 checkpoint 相同，多乘
+  127/7 会让每层专家输出放大约 18 倍、两层叠乘后模型输出乱码；修正后真实 checkpoint 输出连贯文本。
+- decode 优化验证（合成权重、真实配置、双卡）：`generate` 贪心与 eager 逐 token 一致；CUDA Graph 路径
+  可复用同一 `Qwen4State`，`max_seq_len` 边界、EOS 提前结束与单卡（tiny）路径均与 eager 一致；
+  `tests/test_qwen4.py` 新增 `test_qwen4_cuda_graph_decode_matches_eager`。合成基准（随机权重、stub PLE）：
+  优化前 decode 53.2 ms/tok（18.8 tok/s），优化后 eager 串行约 29 ms/tok、CUDA Graph 约 23 ms/tok
+  （43–48 tok/s）；200 token prefill 约 95 ms；tinyops 内核修复后 CUDA Graph 59–60 tok/s
+  （约 16.7 ms/tok）。
+- tinyops 内核修复（`csrc/ops/grouped_gemm_quant.cu`、`csrc/ops/causal_conv.cu`，各自 pytest 全通过）：
+  - `grouped_gemm_w4a8` 原实现每线程每 k-tile 发 16 条跨步全局 load（8 倍重复访存、无预取）；改为
+    每线程 2 个合并字协作载入共享内存 raw tile + 寄存器预取下一 k-tile，按组边界 flush：
+    gate_up（M=128, K=2048, N=1024, block_m=16）89.1 → 31.8 µs，down（K=512, N=2048）25.3 → 13.0 µs；
+  - `causal_conv_decode` 原来 grid = batch（decode 时仅 1 个 block 扫 8192 通道）；改为按
+    (batch, 通道分块) 铺开：23–27 → 9.7 µs。
+  两项合计合成基准 CUDA Graph decode 43–48 → 59–60 tok/s；剩余热点为 bf16 `linear`（约 4.6 ms/tok，
+  已接近显存带宽）与 `hc_mix`（约 1.5 ms/tok）。
+- 真实 checkpoint（msModelSlim W4A8，14 shard，48.9 GB，加载约 17.4 s）：`tests/test_qwen4.py` 的
+  checkpoint smoke 测试（贪心 8 token 续写 "The capital of France is" 含 "Paris"）通过；示例 CLI：
+  `--reasoning-effort off --prompt "用一句话介绍杭州。"` 输出 "杭州是一座将千年江南韵味与现代都市活力交融的
+  城市，以西湖的诗意山水、深厚的南宋文脉和蓬勃的数字经济而闻名于世。"；`--raw-prompt` 续写
+  "The capital of France is" → " Paris. The capital of France is not London/Berlin. …"（贪心；bf16 原子
+  归约的微小数值差异偶尔会翻转接近的 logits，不同次运行个别 token 可能不同）；`--reasoning-effort low`
+  先输出思维链（128 token 内可能尚未结束 thinking）。
+- 性能（2 卡：cuda:0 3080 Ti 12GB 16 层 + embed，cuda:1 5070 Ti 16GB 24 层 + mixer + lm_head）：
+  真实 checkpoint 连续生成（33 token prompt，76–94 token 输出）50–56 tok/s（CUDA Graph，含每 state 的
+  graph 捕获）；128 token 端到端约 48–51 tok/s；显存 allocated 8.33 / 11.97 GiB、峰值 9.24 / 12.86 GiB；
+  PLE 表 23.0 GB 常驻宿主机 mmap。
+- tinyops 修复：`csrc/ops/attention_prefill.cu` 两处 `cudaFuncSetAttribute(kernel,
+  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)` 原被 `static bool configured` 保护，只在首个
+  设备上生效；head_dim 256 的动态 smem 66 KB 超过 48 KB 默认上限，导致切到第二张卡时
+  `cudaErrorInvalidValue`。改为每次 launch 无条件调用（该属性是 per-device 的）。
+- 测试：`tests/test_qwen4.py` 6 项（哈希参数、int4 重打包、tiny 对照 prefill/decode/generate、
+  CUDA Graph decode 与 eager 一致、dense 上限拒绝、真实 checkpoint smoke，后两项需真实 checkpoint 与
+  2 卡，缺失时 `pytest.skip`）。

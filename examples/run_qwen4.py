@@ -1,0 +1,130 @@
+"""Run Qwen4 text generation locally with a quantized W4A8 checkpoint.
+
+Example::
+
+    python examples/run_qwen4.py --model-path D:\\models\\Qwen4-35B-A3B-w4a8 ^
+        --devices cuda:0,cuda:1 --prompt "用一句话介绍杭州。" --max-new-tokens 128
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from tinyinfer.models.qwen4 import Qwen4Config, Qwen4ForCausalLM, load_qwen4_checkpoint
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run Qwen4 text generation locally")
+    parser.add_argument("--model-path", default=r"D:\models\Qwen4-35B-A3B-w4a8")
+    parser.add_argument("--devices", default="cuda:0,cuda:1", help="comma separated devices for the layer split")
+    parser.add_argument("--prompt", default="用一句话介绍杭州。")
+    parser.add_argument("--system", default=None)
+    parser.add_argument("--raw-prompt", action="store_true", help="use the prompt as-is without the chat template")
+    parser.add_argument(
+        "--reasoning-effort",
+        default="low",
+        choices=["off", "low", "high", "xhigh"],
+        help="chat template thinking budget",
+    )
+    parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-k", type=int, default=0)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--verbose", action="store_true", help="print shard loading progress")
+    return parser.parse_args()
+
+
+def load_tokenizer(model_path: str):
+    from transformers import AutoTokenizer
+
+    if os.path.isdir(os.path.join(model_path, "tokenizer-compat")):
+        return AutoTokenizer.from_pretrained(model_path, subfolder="tokenizer-compat")
+    return AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+
+
+def build_prompt_ids(tokenizer, args: argparse.Namespace) -> list[int]:
+    if args.raw_prompt:
+        return list(tokenizer.encode(args.prompt, add_special_tokens=False))
+    messages = []
+    if args.system:
+        messages.append({"role": "system", "content": args.system})
+    messages.append({"role": "user", "content": args.prompt})
+    kwargs = {"add_generation_prompt": True, "tokenize": True, "return_dict": True}
+    try:
+        rendered = tokenizer.apply_chat_template(
+            messages, reasoning_effort=args.reasoning_effort, preserve_thinking=True, **kwargs
+        )
+    except TypeError:
+        rendered = tokenizer.apply_chat_template(messages, **kwargs)
+    ids = rendered if isinstance(rendered, (list, tuple)) else rendered["input_ids"]
+    if len(ids) and isinstance(ids[0], (list, tuple)):
+        ids = ids[0]
+    return [int(token) for token in ids]
+
+
+def load_eos_ids(model_path: str, config: Qwen4Config) -> list[int]:
+    ids: set[int] = set()
+    gen_path = os.path.join(model_path, "generation_config.json")
+    if os.path.exists(gen_path):
+        with open(gen_path, "r", encoding="utf-8") as f:
+            eos = json.load(f).get("eos_token_id")
+        if isinstance(eos, (list, tuple)):
+            ids.update(int(token) for token in eos)
+        elif eos is not None:
+            ids.add(int(eos))
+    if not ids:
+        ids.add(config.eos_token_id)
+    return sorted(ids)
+
+
+def main() -> None:
+    args = parse_args()
+    torch.set_grad_enabled(False)
+    config = Qwen4Config.from_pretrained(args.model_path)
+    devices = [item.strip() for item in args.devices.split(",") if item.strip()]
+    started = time.time()
+    model = Qwen4ForCausalLM(config, dtype=torch.bfloat16, devices=devices, quantized=True)
+    load_qwen4_checkpoint(model, args.model_path, verbose=args.verbose)
+    if args.verbose:
+        print(f"model loaded in {time.time() - started:.1f}s", flush=True)
+    tokenizer = load_tokenizer(args.model_path)
+    prompt_ids = build_prompt_ids(tokenizer, args)
+    eos_ids = load_eos_ids(args.model_path, config)
+    state = model.new_state()
+    started = time.time()
+    generated = model.generate(
+        prompt_ids,
+        max_new_tokens=args.max_new_tokens,
+        eos_token_ids=eos_ids,
+        temperature=args.temperature,
+        top_k=args.top_k,
+        top_p=args.top_p,
+        seed=args.seed,
+        state=state,
+    )
+    elapsed = max(1e-6, time.time() - started)
+    print("=" * 60)
+    print(tokenizer.decode(generated, skip_special_tokens=False))
+    print("=" * 60)
+    print(
+        f"prompt_tokens={len(prompt_ids)} generated_tokens={len(generated)} "
+        f"elapsed={elapsed:.2f}s speed={len(generated) / elapsed:.2f} tok/s"
+    )
+    if torch.cuda.is_available():
+        for index in range(torch.cuda.device_count()):
+            allocated = torch.cuda.memory_allocated(index) / 2**30
+            peak = torch.cuda.max_memory_allocated(index) / 2**30
+            if peak > 0:
+                print(f"cuda:{index} allocated={allocated:.2f} GiB peak={peak:.2f} GiB")
+
+
+if __name__ == "__main__":
+    main()

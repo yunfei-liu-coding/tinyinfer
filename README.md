@@ -6,6 +6,7 @@
 
 - **文本推理**：paged KV cache + GDN 状态池、continuous batching、CUDA Graph decode、OpenAI 兼容 `/v1/completions`、`/v1/chat/completions`（含 SSE 流式）
 - **W8A8 int8 量化**：权重 per-channel + 激活 per-token 动态量化，支持现场量化与直接加载预量化 checkpoint
+- **MoE + 线性注意力混合文本模型**：W4A8 int4 路由专家 + 全注意力 q/k/v W8A8、GatedDeltaNet 与全注意力 3:1 混合、多流残差（mHC）、宿主 mmap 哈希 n-gram 嵌入（PLE），按显存自动按层切分到多卡，直接加载预量化 checkpoint
 - **VLA 策略服务**：权重转换、图像/状态/提示词预处理、流式 RNG、RUABench 协议（`/metadata`、`/infer`、`/reset`）
 - **语音转写**：增量 KV cache 贪心解码、语言自动检测、转写 / 翻译，OpenAI 兼容 `/v1/audio/transcriptions`（json / text / verbose_json）
 - **中文语音识别**：kaldi fbank / LFR / CMVN 前端 + 非自回归 CIF 解码（单次前向，无自回归循环），长音频按静音切分，OpenAI 兼容 `/v1/audio/transcriptions`
@@ -20,6 +21,7 @@
 |---|---|---|
 | Qwen3.5-4B | bf16 | 82 tok/s（decode） |
 | Qwen3.5-4B | W8A8 int8 | 130 tok/s（现场量化） |
+| Qwen4-35B-A3B | W4A8 | 50–56 tok/s（decode，CUDA Graph，2 卡：3080 Ti + 5070 Ti） |
 | pi0.5 VLA | bf16 | 8（125 ms/次） |
 | Whisper-large-v3 | bf16 | 22× 实时（3.8 s 音频 0.17 s） |
 | Whisper-large-v3 | W8A8 int8 | 12× 实时（3.8 s 音频 0.32 s） |
@@ -33,7 +35,7 @@
 | PaddleOCR-VL | W8A8 int8 | 0.35 s/张（现场量化） |
 | Qwen-Image-2.1-Turbo | W8A8 int8 | 1024×1024 15.0 s/张（8 步，峰值 8.1 GiB） |
 
-> FPS 口径：文本为 decode tokens/s，VLA 为每秒推理次数，Whisper / Paraformer 为音频秒/推理秒（实时倍率），TTS 为端到端合成的音频秒/推理秒（含前端、采样与声码器），OCR 为单张图片端到端识别耗时，图像生成为单张 1024×1024 端到端耗时（含文本编码、8 步去噪与 VAE 解码）；RTX 3080 Ti 12GB 实测（pi0.5 为 5070 Ti 16GB）。Qwen-Image 只提供 W8A8 转换（bf16 权重约 30 GiB，12 / 16 GiB 显卡放不下）。
+> FPS 口径：文本为 decode tokens/s，VLA 为每秒推理次数，Whisper / Paraformer 为音频秒/推理秒（实时倍率），TTS 为端到端合成的音频秒/推理秒（含前端、采样与声码器），OCR 为单张图片端到端识别耗时，图像生成为单张 1024×1024 端到端耗时（含文本编码、8 步去噪与 VAE 解码）；RTX 3080 Ti 12GB 实测（pi0.5 为 5070 Ti 16GB；Qwen4 为 3080 Ti 12GB + 5070 Ti 16GB 双卡按层切分）。Qwen-Image 只提供 W8A8 转换（bf16 权重约 30 GiB，12 / 16 GiB 显卡放不下）。
 
 ## 环境与安装
 
@@ -61,6 +63,23 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 流式请求加 `"stream": true`（SSE）。decode 默认启用 CUDA Graph（`--no-cuda-graph` 可关闭；CPU 或 `tp/pp > 1` 自动退化 eager）。其他参数：`--device`（`cuda:0`）、`--dtype`（`bfloat16`）、`--max-running-reqs`（8）、`--kv-cache-mb`（1024）、`--max-context-len`（32768）等。
+
+### Qwen4-35B-A3B 多卡文本生成
+
+msModelSlim W4A8 预量化 checkpoint（`Eco-Tech/Qwen4-35B-A3B-w4a8`，`model.language_model.*` + `lm_head.*`，
+14 个 shard，48.9 GB：语言权重 21.2 GB + PLE n-gram 表 23.0 GB int8）可直接加载，按显存自动把 40 层切分到
+多张卡（PLE 表常驻宿主机 mmap，不占显存）：
+
+```bash
+python examples/run_qwen4.py --prompt "用一句话介绍杭州。" --max-new-tokens 128
+python examples/run_qwen4.py --prompt "用一句话介绍杭州。" --reasoning-effort off --max-new-tokens 64
+python examples/run_qwen4.py --raw-prompt --prompt "The capital of France is" --max-new-tokens 16
+```
+
+`--model-path`（默认 `D:\models\Qwen4-35B-A3B-w4a8`）、`--devices`（默认 `cuda:0,cuda:1`）、
+`--reasoning-effort off|low|high|xhigh`（默认 `low`，chat template 默认 `high`）、`--system`、
+`--temperature` / `--top-k` / `--top-p` / `--seed`、`--verbose`。仅支持单序列文本生成；序列长度上限
+2051（QSA 稀疏索引器路径未实现，超过报错）。
 
 ### pi0.5 策略服务
 
@@ -258,7 +277,7 @@ image.save("out.png")  # RGBA PIL Image
 pytest tests -q
 ```
 
-覆盖权重加载、与 HF / FunASR / 官方实现 / ONNX / diffusers 的 logits / token / 波形 / 像素对照、调度与 paged KV、HTTP 端到端、TP/PP、W8A8、CUDA Graph、pi0.5、Whisper、Paraformer、TTS、OCR 与图像生成（`test_weights / test_forward / test_scheduler / test_server / test_parallel / test_quantization / test_cuda_graph / test_pi05 / test_whisper / test_paraformer / test_f5_tts / test_cosyvoice2 / test_ocr / test_qwen_image`）；缺少真实 checkpoint 的测试自动 `pytest.skip`。
+覆盖权重加载、与 HF / FunASR / 官方实现 / ONNX / diffusers 的 logits / token / 波形 / 像素对照、调度与 paged KV、HTTP 端到端、TP/PP、W8A8、CUDA Graph、pi0.5、Whisper、Paraformer、TTS、OCR、图像生成与 MoE / 线性注意力文本模型（`test_weights / test_forward / test_scheduler / test_server / test_parallel / test_quantization / test_cuda_graph / test_pi05 / test_whisper / test_paraformer / test_f5_tts / test_cosyvoice2 / test_ocr / test_qwen_image / test_qwen4`）；缺少真实 checkpoint 的测试自动 `pytest.skip`。
 
 ## 实测数据（RTX 3080 Ti 12GB）
 
@@ -293,13 +312,14 @@ pytest tests -q
 - CosyVoice2 与官方实现 / ONNX 对照：SpeechTokenizerV2 token 919/919 完全一致、CAM++ 说话人向量余弦 0.999999、flow encoder 最大误差 1.4e-6、decoder 与官方 ONNX 最大误差 4.5e-5（CPU fp32）、CFM 与官方求解循环逐位一致、HiFT 波形最大误差 2.4e-3（余弦 0.999999）、Qwen2.5-0.5B 隐藏态与 transformers 最大误差 1.3e-5 且同 seed 生成 320 token 完全一致；端到端中文输出经 Paraformer 识别为 "你好欢迎使用语音合成系统今天的天气非常好"，详见 [docs/plan.md](docs/plan.md) 18 节；
 - PaddleOCR-VL 与 HF 参考实现 last-position logits 余弦 0.9997、贪心 20/20 token 一致，W8A8 输出文本与 bf16 一致，详见 [docs/plan.md](docs/plan.md) 16 节；
 - Qwen-Image-2.1-Turbo（W8A8）与官方 diffusers 管线（bf16）对照：256×256 同 seed 8 步采样初始 latents 完全一致，逐步速度场余弦 0.9992 → 0.9963，最终图像像素余弦 0.998（平均绝对差 4.4/255）；DiT 2 层 fp32 切片逐元素误差 < 2e-4、32 层 bf16 余弦 0.99945，文本塔 bf16 与 diffusers 嵌入余弦 0.9994（W8A8 0.925），VAE 解码 fp32 最大误差 4.1e-6，详见 [docs/plan.md](docs/plan.md) 19 节。
+- Qwen4-35B-A3B（W4A8）tiny fp32 模型与 transformers `Qwen4ExpForCausalLM` 对照：prefill logits 最大误差 < 2e-3、余弦 > 0.9999，cached decode 逐 token 一致；量化格式（dense int8 / embed 打包 / int4 专家重打包）与官方 bf16 checkpoint 逐元素核对；真实 msModelSlim W4A8 checkpoint（14 shard，加载 17.4 s）在 3080 Ti 12GB + 5070 Ti 16GB 双卡按层切分（16 / 24 层），CUDA Graph 贪心 decode 50–56 tok/s（含 graph 捕获的 128 token 端到端 48–51 tok/s），显存 allocated 8.33 / 11.97 GiB、峰值 9.24 / 12.86 GiB，checkpoint smoke 测试（"The capital of France is" → " Paris"）通过，详见 [docs/plan.md](docs/plan.md) 20 节。
 
 ## 目录结构
 
 ```
 tinyinfer/
 ├── tinyinfer/
-│   ├── models/       # qwen3_5.py / pi05.py / whisper.py / paraformer.py / f5_tts.py / vocos.py / qwen2.py / s3tokenizer.py / campplus.py / cosyvoice2_flow.py / hift.py / paddleocr_vl.py / qwen3_vl.py / qwen_image21.py / qwen_image_vae.py / registry.py
+│   ├── models/       # qwen3_5.py / qwen4.py / pi05.py / whisper.py / paraformer.py / f5_tts.py / vocos.py / qwen2.py / s3tokenizer.py / campplus.py / cosyvoice2_flow.py / hift.py / paddleocr_vl.py / qwen3_vl.py / qwen_image21.py / qwen_image_vae.py / registry.py
 │   ├── layers/       # linear.py（含 W8A8）/ attention.py / linear_attn.py / norm.py / rotary.py
 │   ├── cache/        # kv_pool.py / gdn_state_pool.py / scheduler.py
 │   ├── executor/     # forward_batch.py / model_runner.py
@@ -311,14 +331,14 @@ tinyinfer/
 │   ├── image/        # qwen_image_synthesizer.py
 │   ├── server/       # engine.py / tokenizer.py / http.py / pi05_http.py / whisper_http.py / asr_http.py / tts_http.py / ocr_http.py / image_http.py
 │   └── utils/        # weights.py
-├── examples/         # run_server.py / run_pi05_server.py / run_whisper_server.py / run_paraformer_server.py / run_tts_server.py / run_ocr_server.py / run_image_server.py
+├── examples/         # run_server.py / run_qwen4.py / run_pi05_server.py / run_whisper_server.py / run_paraformer_server.py / run_tts_server.py / run_ocr_server.py / run_image_server.py
 ├── tools/            # convert_pi05_checkpoint.py / convert_paraformer_checkpoint.py / convert_f5tts_checkpoint.py / convert_cosyvoice2_checkpoint.py / convert_qwen_image_checkpoint.py / gen_pi05_reference.py
 ├── tests/
-└── docs/plan.md      # 设计、里程碑 M0–M12、数值与实测记录
+└── docs/plan.md      # 设计、里程碑 M0–M13、数值与实测记录
 ```
 
 ## 文档与 License
 
-- [docs/plan.md](docs/plan.md)：范围、架构事实、模块划分、里程碑 M0–M12、pi0.5 / W8A8 / Whisper / Paraformer / F5-TTS / CosyVoice2 / CUDA Graph / OCR / 图像生成 细节
+- [docs/plan.md](docs/plan.md)：范围、架构事实、模块划分、里程碑 M0–M13、pi0.5 / W8A8 / Whisper / Paraformer / F5-TTS / CosyVoice2 / CUDA Graph / OCR / 图像生成 / MoE 与线性注意力文本模型 细节
 - [tinyops/README.md](https://github.com/yunfei-liu-coding/tinyops/blob/main/README.md)：算子库接口与语义
 - [Apache-2.0](LICENSE) © 2026 yunfei-liu-coding
