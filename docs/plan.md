@@ -707,3 +707,72 @@ tinyinfer：
 - 服务端：`TestClient` 端到端（stub 校验参数与错误路径 + 真实权重识别 `Hello OCR 2025`）；
 - 测试：`tests/test_ocr.py` 13 项（配置解析 / M-RoPE 位置 id 与布局 / 严格权重加载与几何校验 / 增量解码等价 / 视觉位置插值 /
   W8A8 / 图像输入转换 / HTTP 端到端 + 真实识别、HF 对照、W8A8 与真实服务），tinyinfer 全量 59 项通过。
+
+## 17. Paraformer 中文语音识别支持（M10）
+
+本地 checkpoint：ModelScope `iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch`
+下载到 `D:\models\paraformer-large`（`model.pt` 881 MB，224.4M 参数，`config.yaml` / `am.mvn` / `tokens.json` /
+`example/asr_example.wav`）。转换后的 tinyinfer 格式在 `D:\models\paraformer-large-tinyinfer`
+（`model.safetensors` 956 个张量 + `config.json` + `tokens.json`）。参考实现为 FunASR 源码
+（`funasr.models.paraformer.model.Paraformer` + `WavFrontend`，对照时仅需 stub 掉未使用的 `librosa`）。
+
+### 17.1 前端（`tinyinfer/audio/fbank.py`）
+
+- 波形 `* 32768`（FunASR `WavFrontend` 的 `upsacle_samples=True`，key 拼写按 FunASR 原样兼容）；
+- kaldi fbank：25 ms / 10 ms、`snip_edges`、去直流、预加重 0.97、Hamming、power spectrum
+  （`round_to_power_of_two` 到 512）、80 mel（low 20 Hz / high Nyquist，kaldi 三角滤波）、自然对数、
+  log 下限 `FLT_EPSILON`；纯 torch 实现（不依赖 torchaudio / kaldi），`dither` 默认 0 保证确定性；
+- LFR：`lfr_m=7, lfr_n=6`，左侧复制 `(lfr_m-1)//2=3` 帧首帧，尾部 padding 公式与 FunASR `apply_lfr` 逐行一致；
+- CMVN：`(x + means) * vars`，`am.mvn` 解析规则与 FunASR `load_cmvn` 一致，转换时写入
+  `frontend.cmvn`（2×560）随 safetensors 分发；
+- 对齐结果：example wav 上 fbank 与 `kaldi_native_fbank` 最大误差 1.75e-4（均值 4.7e-6），
+  LFR + CMVN 全链路最大误差 2.7e-5；`test_paraformer.py` 断言 < 1e-3。
+
+### 17.2 模型（`tinyinfer/models/paraformer.py`）
+
+| 模块 | 计算 | 算子 |
+|---|---|---|
+| Encoder 输入 | `x * sqrt(512)` + 正弦位置编码（位置从 1 开始，`log(10000)/(depth/2-1)`） | torch 逐元素 |
+| `encoders0.0`（560→512） | 首个 SANM 层：LayerNorm(560) → MHSA（4 头×128，非因果）+ FSMN（对 v 的深度可分离 conv1d k=11 + 残差）→ 无残差直通 → LayerNorm(512) → FFN（512→2048 ReLU→512） | `layernorm`、`linear`、`attention_prefill(is_causal=False)`、unfold 深度卷积、`torch.relu` |
+| `encoders.0..48`（49 层） | 同上，输入 512、带注意力残差 | 同上 |
+| `after_norm` | LayerNorm(512) | `layernorm` |
+| `predictor`（CifPredictorV2） | `relu(conv1d(512→512, k=3, pad=1))` → `cif_output`（512→1）→ sigmoid → relu(α)；尾部追加 0.45 帧；`cif_v1`：float64 前缀和取整触发峰值，峰值区间加权和得 acoustic embeddings，`token_num = floor(Σα)` | unfold + `linear`、`linear`、向量化 torch（`cumsum`/`roll`/索引） |
+| `decoder.decoders.0..15` | NAR：LayerNorm → FFN（512→2048 ReLU→LayerNorm(2048)→512，无残差）；LayerNorm → FSMN（无 QKV 自注意力）；LayerNorm → cross-attention（q 来自解码器、k/v 来自 encoder memory） | `layernorm`、`linear`、unfold 深度卷积、`attention_prefill(is_causal=False, cu_seqlens_q/k)` |
+| `decoder.decoders3.0` | 仅 FFN 的收尾层 | `layernorm`、`linear` |
+| `after_norm` + `output_layer` | LayerNorm(512) → Linear(512→8404, bias) | `layernorm`、`linear` |
+
+要点：
+
+- 所有张量名与 FunASR checkpoint 完全一致（`encoder.* / predictor.* / decoder.*`），`load_weights` 为严格全量加载，
+  只跳过 `frontend.cmvn`；训练期 `decoder.embed.0.weight` 在转换脚本中丢弃（推理路径不使用）；
+- 线性层全部是 `LinearBase`（w8a8 现场量化共 284 个），FSMN / CIF 卷积保持浮点；
+- decoder 输出过滤 `blank=0 / sos=1 / eos=2` 后作为 token 序列；
+- 单次前向无自回归循环、无 KV cache；`forward(feats)` 返回 `{"tokens", "token_num", "logits"(可选),
+  "acoustic_embeds", "peak_fires", "alphas"}`。
+
+### 17.3 转换脚本、管线与服务端
+
+- `tools/convert_paraformer_checkpoint.py`：读取 FunASR 目录（`model.pt` / `config.yaml` / `am.mvn` / `tokens.json`），
+  校验 `SANMEncoder` / `ParaformerSANMDecoder` / `CifPredictorV2` / `WavFrontend`，写出 `model.safetensors`
+  （含 `frontend.cmvn`）、`config.json`、`tokens.json`；
+- `tinyinfer/audio/paraformer_transcriber.py`：`ParaformerTranscriber.transcribe(audio, sample_rate)` /
+  `transcribe_bytes(wav)`；非 16 kHz 自动重采样（复用 Whisper 的 Hann-sinc 重采样）；
+  `split_on_silence` 将 > 20 s 的音频在窗口后 30% 的低能量帧处切分（无静音则硬切），逐段识别后 token 拼接；
+- `tinyinfer/server/asr_http.py` + `examples/run_paraformer_server.py`：`/health`、`/v1/models`、
+  `POST /v1/audio/transcriptions`（`json` / `text` / `verbose_json`，模型挂在 `app.state` 避免闭包滞留显存），
+  默认端口 8783。
+
+### 17.4 验证结果（真实 checkpoint）
+
+- 前端：fbank 与 `kaldi_native_fbank` 最大误差 1.75e-4，LFR/CMVN 全链路 2.7e-5；
+- 与 FunASR 参考实现（同一 example wav，CPU fp32）：encoder 最大误差 4.7e-7、CIF alphas 1.5e-9、
+  acoustic embeddings 1.8e-7、decoder log_softmax 最大误差 1.5e-4（余弦 1.0000），token 序列 19/19 完全一致，
+  文本为 "欢迎大家来体验达摩院推出的语音识别模型"（CIF 长度 20，其中 1 个为特殊 token 被过滤）；
+- 合成 tiny 模型（hidden 64 / 2 层 encoder / 2 层 decoder / 4 mel / LFR 2×2）：权重严格加载、
+  `_cif_v1` 手算对照（1.4 / 3.0）、CIF 尾部 0.45 帧、conv1d / FSMN 与 `F.conv1d` 对照、正弦位置编码、
+  W8A8 22 个线性层余弦 > 0.9、转写器（16k / 8k 重采样 / WAV bytes）与 `/v1/audio/transcriptions` 全路径；
+- 性能（3080 Ti 12GB，3 次取最优，含前端）：
+  - bf16：权重 0.40 GiB、加载 0.49 s；5.55 s 音频 56.9 ms（97× 实时）；28.5 s 拼接音频（切 2 段）94.8 ms（301× 实时）；
+  - W8A8：权重 0.20 GiB、加载 0.41 s；5.55 s 音频 52.5 ms（106× 实时）；28.5 s 音频 146.4 ms（195× 实时）；
+- 测试：`tests/test_paraformer.py` 22 项（前端 5 / 转换 2 / 模型 6 / 转写器与服务 3 / 真实 checkpoint 4 /
+  与 FunASR 对照 1 等），W8A8 输出文本与 bf16 一致；tinyinfer 全量 81 项通过。
