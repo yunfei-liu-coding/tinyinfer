@@ -40,6 +40,7 @@ states are transferred at device boundaries.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -1964,19 +1965,31 @@ class _VerifyRecorder:
         self._ple_pending.append(hidden)
 
     def flush(self) -> None:
+        # Batched copies must stay within one device (multi-GPU layer splits
+        # record layers on several devices inside the same verify pass).
         if self._gdn_pending_layers:
+            groups: dict[torch.device, list[int]] = {}
+            for index, layer_id in enumerate(self._gdn_pending_layers):
+                groups.setdefault(self.gdn[layer_id]["mixed"].device, []).append(index)
+            for indices in groups.values():
+                layers = [self._gdn_pending_layers[i] for i in indices]
+                for name in self._GDN_FIELDS:
+                    torch._foreach_copy_(
+                        [self.gdn[layer_id][name] for layer_id in layers],
+                        [self._gdn_pending[name][i] for i in indices],
+                    )
             for name in self._GDN_FIELDS:
-                torch._foreach_copy_(
-                    [self.gdn[layer_id][name] for layer_id in self._gdn_pending_layers],
-                    self._gdn_pending[name],
-                )
                 self._gdn_pending[name].clear()
             self._gdn_pending_layers.clear()
         if self._ple_pending_layers:
-            torch._foreach_copy_(
-                [self.ple[layer_id] for layer_id in self._ple_pending_layers],
-                self._ple_pending,
-            )
+            groups = {}
+            for index, layer_id in enumerate(self._ple_pending_layers):
+                groups.setdefault(self.ple[layer_id].device, []).append(index)
+            for indices in groups.values():
+                torch._foreach_copy_(
+                    [self.ple[self._ple_pending_layers[i]] for i in indices],
+                    [self._ple_pending[i] for i in indices],
+                )
             self._ple_pending.clear()
             self._ple_pending_layers.clear()
 
@@ -2513,6 +2526,19 @@ class _Qwen4HybridDecodeGraph:
         self.graph_final = None
 
 
+@dataclass
+class _VerifyStage:
+    """One captured verify graph segment on a single device."""
+
+    device: torch.device
+    start: int
+    end: int
+    group_start: bool
+    first_overall: bool
+    last: bool
+    graph: torch.cuda.CUDAGraph | None = None
+
+
 class _Qwen4SpecRunner:
     """Speculative decoding runner (greedy) for MTP or DFlash2 draft heads."""
 
@@ -2547,28 +2573,40 @@ class _Qwen4SpecRunner:
             self.mtp_state = self.mtp.new_layer_state(state.max_seq_len)
         self.model = model
         self.state = state
-        self.device = model.devices[0]
         self.dtype = model.dtype
         self.hc_hidden = model.config.hc_hidden_size
+        self.layer_groups: list[tuple[torch.device, list[int]]] = []
+        for layer_id, layer in enumerate(model.layers):
+            if not self.layer_groups or self.layer_groups[-1][0] != layer.device:
+                self.layer_groups.append((layer.device, []))
+            self.layer_groups[-1][1].append(layer_id)
+        self.devices = [device for device, _ in self.layer_groups]
+        self.head_device = self.devices[-1]
+        self.embed_device = model.embed_device
+        self.draft_device = self.head_device
+        self.device = self.head_device
+        self.streams = {
+            device: torch.cuda.Stream(device=device) for device in self.devices
+        }
         self.draft_state = (
             self.draft.new_state(state.max_seq_len) if self.dflash2 else None
         )
         if self.dflash2:
             self.draft.ensure_position_capacity(state.max_seq_len + self.m)
             self.taps_buf = torch.zeros(
-                self.m, self.tap_cols, dtype=self.dtype, device=self.device
+                self.m, self.tap_cols, dtype=self.dtype, device=self.draft_device
             )
             self.draft_ids = torch.full(
                 (self.m,),
                 self.draft.config.mask_token_id,
                 dtype=torch.int64,
-                device=self.device,
+                device=self.draft_device,
             )
-            self.draft_prefix = torch.zeros(1, dtype=torch.int64, device=self.device)
+            self.draft_prefix = torch.zeros(1, dtype=torch.int64, device=self.draft_device)
             self.draft_tokens = torch.empty(
-                self.drafts, dtype=torch.int64, device=self.device
+                self.drafts, dtype=torch.int64, device=self.draft_device
             )
-            self.commit_pos = torch.zeros(1, dtype=torch.int64, device=self.device)
+            self.commit_pos = torch.zeros(1, dtype=torch.int64, device=self.draft_device)
             self.commit_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         else:
             self.taps_buf = None
@@ -2586,21 +2624,21 @@ class _Qwen4SpecRunner:
                 self.snap_ple[layer_id] = torch.empty_like(entry.ple.conv_state)
         self.snap_history: dict[int, torch.Tensor] = {}
 
-        self.ids_buf = torch.zeros(self.m, dtype=torch.int64, device=self.device)
+        self.ids_buf = torch.zeros(self.m, dtype=torch.int64, device=self.embed_device)
         self.emb_buf: torch.Tensor | None = None
         self.emb_pin: torch.Tensor | None = None
         self.draft_emb_buf: torch.Tensor | None = None
         self.draft_emb_pin: torch.Tensor | None = None
         if model.embed_on_host:
             self.emb_buf = torch.zeros(
-                self.m, model.config.hidden_size, dtype=self.dtype, device=self.device
+                self.m, model.config.hidden_size, dtype=self.dtype, device=self.embed_device
             )
             self.emb_pin = torch.zeros(
                 self.m, model.config.hidden_size, dtype=self.dtype, pin_memory=True
             )
             if self.dflash2:
                 self.draft_emb_buf = torch.zeros(
-                    self.m, model.config.hidden_size, dtype=self.dtype, device=self.device
+                    self.m, model.config.hidden_size, dtype=self.dtype, device=self.draft_device
                 )
                 self.draft_emb_pin = torch.zeros(
                     self.m, model.config.hidden_size, dtype=self.dtype, pin_memory=True
@@ -2608,20 +2646,66 @@ class _Qwen4SpecRunner:
                 mask_row = model.embed_tokens[self.draft.config.mask_token_id]
                 self.draft_emb_pin.copy_(mask_row.unsqueeze(0).expand(self.m, -1))
                 self.draft_emb_buf.copy_(self.draft_emb_pin)
-        self.pos_buf = torch.zeros(self.m, dtype=torch.int64, device=self.device)
-        self.multi_seq_lens = torch.zeros(self.m, dtype=torch.int32, device=self.device)
-        self._arange_m = torch.arange(self.m, dtype=torch.int64, device=self.device)
-        self._arange_m_i32 = self._arange_m.to(torch.int32)
+        elif self.dflash2 and model.embed_tokens.device != self.draft_device:
+            # The draft runs on the last device while embed_tokens stays on the
+            # first device; stage the block embeddings through a small buffer.
+            self.draft_emb_buf = torch.zeros(
+                self.m, model.config.hidden_size, dtype=self.dtype, device=self.draft_device
+            )
+            mask_row = model.embed_tokens[self.draft.config.mask_token_id].to(self.draft_device)
+            self.draft_emb_buf.copy_(mask_row.unsqueeze(0).expand(self.m, -1))
+        # Target tap layers that live on another device than the draft head
+        # write into a local staging buffer that is copied into taps_buf after
+        # verification (cross-device copies are not captured in CUDA graphs).
+        self.remote_taps: dict[torch.device, torch.Tensor] = {}
+        self.remote_tap_map: dict[torch.device, list[tuple[int, int]]] = {}
+        self._remote_tap_local: dict[int, int] = {}
+        if self.dflash2:
+            hidden = model.config.hidden_size
+            for layer_id in sorted(model._tap_slots):
+                device = model.layers[layer_id].device
+                if device == self.draft_device:
+                    continue
+                pairs = self.remote_tap_map.setdefault(device, [])
+                self._remote_tap_local[layer_id] = len(pairs)
+                pairs.append((model._tap_slots[layer_id], len(pairs)))
+            for device, pairs in self.remote_tap_map.items():
+                self.remote_taps[device] = torch.zeros(
+                    self.m, len(pairs) * hidden, dtype=self.dtype, device=device
+                )
+        self._pos_bufs = {
+            device: torch.zeros(self.m, dtype=torch.int64, device=device) for device in self.devices
+        }
+        self._multi_seq_lens = {
+            device: torch.zeros(self.m, dtype=torch.int32, device=device)
+            for device in self.devices
+        }
+        self._arange_by_device = {
+            device: torch.arange(self.m, dtype=torch.int64, device=device)
+            for device in self.devices
+        }
+        self._arange_i32_by_device = {
+            device: value.to(torch.int32)
+            for device, value in self._arange_by_device.items()
+        }
+        first_device = self.devices[0]
+        # Single-device aliases kept for tests and simple callers.
+        self.pos_buf = self._pos_bufs[first_device]
+        self.multi_seq_lens = self._multi_seq_lens[first_device]
+        self._arange_m = self._arange_by_device[first_device]
+        self._arange_m_i32 = self._arange_i32_by_device[first_device]
         self.logits_buf = torch.empty(
-            self.m, model.config.vocab_size, dtype=self.dtype, device=self.device
+            self.m, model.config.vocab_size, dtype=self.dtype, device=self.head_device
         )
-        self.pred_buf = torch.zeros(self.m, dtype=torch.int64, device=self.device)
-        self.hidden_buf = torch.empty(self.m, self.hc_hidden, dtype=self.dtype, device=self.device)
+        self.pred_buf = torch.zeros(self.m, dtype=torch.int64, device=self.head_device)
+        self.hidden_buf = torch.empty(
+            self.m, self.hc_hidden, dtype=self.dtype, device=self.head_device
+        )
         self.ple_buffers: dict[int, torch.Tensor] = {}
         for layer_id, layer in enumerate(model.layers):
             if layer.ple is not None:
                 self.ple_buffers[layer_id] = torch.zeros(
-                    self.m, layer.ple.ple_embed_dim, dtype=self.dtype, device=self.device
+                    self.m, layer.ple.ple_embed_dim, dtype=self.dtype, device=layer.device
                 )
         # When the PLE table lives on the host, split the verify graph right
         # before the first PLE layer so the remaining tokens' host gather can
@@ -2634,23 +2718,61 @@ class _Qwen4SpecRunner:
         self._split_layer: int | None = (
             min(host_ple_layers) if host_ple_layers and min(host_ple_layers) > 0 else None
         )
+        # One verify graph per device group, plus an extra split right before
+        # the first host-PLE layer (host gather overlaps the preceding GPU work).
+        self.stages: list[_VerifyStage] = []
+        for group_index, (device, layer_ids) in enumerate(self.layer_groups):
+            start, end = layer_ids[0], layer_ids[-1] + 1
+            if self._split_layer is not None and start < self._split_layer < end:
+                pieces = [(start, self._split_layer), (self._split_layer, end)]
+            else:
+                pieces = [(start, end)]
+            for piece_index, (piece_start, piece_end) in enumerate(pieces):
+                self.stages.append(
+                    _VerifyStage(
+                        device=device,
+                        start=piece_start,
+                        end=piece_end,
+                        group_start=piece_index == 0,
+                        first_overall=group_index == 0 and piece_index == 0,
+                        last=group_index == len(self.layer_groups) - 1
+                        and piece_index == len(pieces) - 1,
+                    )
+                )
+        self.stage_bufs: list[torch.Tensor | None] = [
+            None
+            if stage.last
+            else torch.zeros(self.m, self.hc_hidden, dtype=self.dtype, device=stage.device)
+            for stage in self.stages
+        ]
+        self.hidden_in = {
+            device: torch.zeros(self.m, self.hc_hidden, dtype=self.dtype, device=device)
+            for device, _ in self.layer_groups[1:]
+        }
+        self._stage_events = [torch.cuda.Event() for _ in self.stages]
+        self._draft_event = torch.cuda.Event()
+        self._ple_fill_stage = 0
+        if self._split_layer is not None:
+            for index, stage in enumerate(self.stages):
+                if stage.start == self._split_layer:
+                    self._ple_fill_stage = index
+                    break
         self.split_hidden_buf: torch.Tensor | None = (
-            torch.empty(self.m, self.hc_hidden, dtype=self.dtype, device=self.device)
-            if self._split_layer is not None
+            self.stage_bufs[0]
+            if self._split_layer is not None and len(self.stages) > 1
             else None
         )
-        self.draft_tok_in = torch.zeros(1, dtype=torch.int64, device=self.device)
-        self.draft_hc_in = torch.zeros(1, self.hc_hidden, dtype=self.dtype, device=self.device)
-        self.draft_pos = torch.zeros(1, dtype=torch.int64, device=self.device)
-        self.draft_tok_out = torch.zeros(1, dtype=torch.int64, device=self.device)
-        self.draft_hc_out = torch.zeros(1, self.hc_hidden, dtype=self.dtype, device=self.device)
-        self.pending_hc = torch.zeros(1, self.hc_hidden, dtype=self.dtype, device=self.device)
-        self.stream = torch.cuda.Stream(device=self.device)
+        self.draft_tok_in = torch.zeros(1, dtype=torch.int64, device=self.head_device)
+        self.draft_hc_in = torch.zeros(1, self.hc_hidden, dtype=self.dtype, device=self.head_device)
+        self.draft_pos = torch.zeros(1, dtype=torch.int64, device=self.head_device)
+        self.draft_tok_out = torch.zeros(1, dtype=torch.int64, device=self.head_device)
+        self.draft_hc_out = torch.zeros(1, self.hc_hidden, dtype=self.dtype, device=self.head_device)
+        self.pending_hc = torch.zeros(1, self.hc_hidden, dtype=self.dtype, device=self.head_device)
         self.verify_graph: torch.cuda.CUDAGraph | None = None
         self.verify_pre_graph: torch.cuda.CUDAGraph | None = None
         self.verify_post_graph: torch.cuda.CUDAGraph | None = None
         self.draft_graph: torch.cuda.CUDAGraph | None = None
-        self.rollback_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.rollback_graphs: dict[int, dict[torch.device, torch.cuda.CUDAGraph]] = {}
         self.stats = {
             "rounds": 0,
             "drafts": 0,
@@ -2659,8 +2781,12 @@ class _Qwen4SpecRunner:
         }
         self._capture()
 
+    @contextlib.contextmanager
+    def _stream_ctx(self, device: torch.device):
+        with torch.cuda.device(device), torch.cuda.stream(self.streams[device]):
+            yield
+
     def _verify_embed(self, state_arg: Qwen4State) -> torch.Tensor:
-        self._snapshot_gpu(state_arg)
         model = self.model
         if model.embed_on_host:
             assert self.emb_buf is not None
@@ -2670,25 +2796,42 @@ class _Qwen4SpecRunner:
         return hidden.repeat(1, model.config.hc_count)
 
     def _run_verify_layers(
-        self, state_arg: Qwen4State, hidden: torch.Tensor, start: int, end: int
+        self,
+        state_arg: Qwen4State,
+        hidden: torch.Tensor,
+        start: int,
+        end: int,
+        device: torch.device,
     ) -> torch.Tensor:
         model = self.model
+        pos_buf = self._pos_bufs[device]
+        multi_seq_lens = self._multi_seq_lens[device]
         for layer_id in range(start, end):
             layer = model.layers[layer_id]
             cos_sin = None
             if layer.layer_type != "linear_attention":
-                cos_sin = model._cos_sin_caches[self.device]
+                cos_sin = model._cos_sin_caches[layer.device]
+            tap_out = None
+            tap_slot = -1
+            if self.dflash2:
+                slot = model._tap_slots.get(layer_id, -1)
+                if slot >= 0:
+                    if layer.device == self.draft_device:
+                        tap_out, tap_slot = self.taps_buf, slot
+                    else:
+                        tap_out = self.remote_taps[layer.device]
+                        tap_slot = self._remote_tap_local[layer_id]
             hidden = layer(
                 hidden,
-                self.pos_buf,
+                pos_buf,
                 cos_sin,
                 None,
                 state_arg.layers[layer_id],
                 None,
                 record=self.recorder,
-                multi_seq_lens=self.multi_seq_lens,
-                tap_out=self.taps_buf,
-                tap_slot=model._tap_slots.get(layer_id, -1) if self.dflash2 else -1,
+                multi_seq_lens=multi_seq_lens,
+                tap_out=tap_out,
+                tap_slot=tap_slot,
             )
         return hidden
 
@@ -2700,28 +2843,29 @@ class _Qwen4SpecRunner:
         self.logits_buf.copy_(logits)
         self.pred_buf.copy_(torch.argmax(logits, dim=-1).to(torch.int64))
 
-    def _run_verify(self, state_arg: Qwen4State) -> None:
+    def _run_stage(self, stage_index: int, state_arg: Qwen4State) -> None:
+        stage = self.stages[stage_index]
         self.recorder.begin()
-        hidden = self._verify_embed(state_arg)
-        hidden = self._run_verify_layers(state_arg, hidden, 0, len(self.model.layers))
-        self.recorder.flush()
-        self._run_verify_head(hidden)
-
-    def _run_verify_pre(self, state_arg: Qwen4State) -> None:
-        assert self._split_layer is not None and self.split_hidden_buf is not None
-        self.recorder.begin()
-        hidden = self._verify_embed(state_arg)
-        hidden = self._run_verify_layers(state_arg, hidden, 0, self._split_layer)
-        self.recorder.flush()
-        self.split_hidden_buf.copy_(hidden)
-
-    def _run_verify_post(self, state_arg: Qwen4State) -> None:
-        assert self._split_layer is not None and self.split_hidden_buf is not None
+        if stage.group_start:
+            self._snapshot_gpu(state_arg, stage.device)
+        if stage.first_overall:
+            hidden = self._verify_embed(state_arg)
+        elif stage.group_start:
+            hidden = self.hidden_in[stage.device]
+        else:
+            previous = self.stage_bufs[stage_index - 1]
+            assert previous is not None
+            hidden = previous
         hidden = self._run_verify_layers(
-            state_arg, self.split_hidden_buf, self._split_layer, len(self.model.layers)
+            state_arg, hidden, stage.start, stage.end, stage.device
         )
         self.recorder.flush()
-        self._run_verify_head(hidden)
+        if stage.last:
+            self._run_verify_head(hidden)
+        else:
+            buffer = self.stage_bufs[stage_index]
+            assert buffer is not None
+            buffer.copy_(hidden)
 
     def _run_draft(self, mtp_state: _LayerState) -> None:
         token, hc = self.mtp.draft_step(
@@ -2752,33 +2896,46 @@ class _Qwen4SpecRunner:
             state.layers[layer_id].ple.get_multi(self.m)
             scratch.layers[layer_id].ple.get_multi(self.m)
         try:
-            self.ids_buf.fill_(0)
-            self.pos_buf.copy_(self._arange_m)
-            self.multi_seq_lens.copy_(self._arange_m_i32 + 1)
-            self.draft_tok_in.fill_(0)
-            self.draft_hc_in.zero_()
-            self.draft_pos.fill_(0)
-            if not self.dflash2:
-                assert scratch_mtp is not None and self.mtp_state is not None
-                scratch_mtp.attn.seq_lens.fill_(1)
-                self.mtp_state.attn.seq_lens.fill_(1)
-            with torch.cuda.device(self.device):
-                stream = self.stream
-                stream.wait_stream(torch.cuda.current_stream(self.device))
-                with torch.cuda.stream(stream):
+            with self._stream_ctx(self.embed_device):
+                self.ids_buf.fill_(0)
+            for device in self.devices:
+                with self._stream_ctx(device):
+                    self._pos_bufs[device].copy_(self._arange_by_device[device])
+                    self._multi_seq_lens[device].copy_(self._arange_i32_by_device[device] + 1)
+            with self._stream_ctx(self.head_device):
+                self.draft_tok_in.fill_(0)
+                self.draft_hc_in.zero_()
+                self.draft_pos.fill_(0)
+                if not self.dflash2:
+                    assert scratch_mtp is not None and self.mtp_state is not None
+                    scratch_mtp.attn.seq_lens.fill_(1)
+                    self.mtp_state.attn.seq_lens.fill_(1)
+            for stage_index, stage in enumerate(self.stages):
+                device = stage.device
+                stream = self.streams[device]
+                with torch.cuda.device(device):
+                    stream.wait_stream(torch.cuda.current_stream(device))
+                    with torch.cuda.stream(stream):
+                        for _ in range(1):
+                            self._run_stage(stage_index, scratch)
+                    torch.cuda.current_stream(device).wait_stream(stream)
+                    torch.cuda.synchronize(device)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=stream):
+                        self._run_stage(stage_index, state)
+                stage.graph = graph
+            draft_device = self.draft_device
+            draft_stream = self.streams[draft_device]
+            draft_kwargs = (
+                {"embed_buf": self.draft_emb_buf} if self.draft_emb_buf is not None else {}
+            )
+            draft_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.device(draft_device):
+                draft_stream.wait_stream(torch.cuda.current_stream(draft_device))
+                with torch.cuda.stream(draft_stream):
                     for _ in range(1):
-                        if self._split_layer is not None:
-                            self._run_verify_pre(scratch)
-                            self._run_verify_post(scratch)
-                        else:
-                            self._run_verify(scratch)
                         if self.dflash2:
                             self.draft_prefix.fill_(1)
-                            draft_kwargs = (
-                                {"embed_buf": self.draft_emb_buf}
-                                if self.draft_emb_buf is not None
-                                else {}
-                            )
                             self.draft.forward_block(
                                 self.draft_state,
                                 model.embed_tokens,
@@ -2792,31 +2949,10 @@ class _Qwen4SpecRunner:
                             )
                         else:
                             self._run_draft(scratch_mtp)
-                torch.cuda.current_stream(self.device).wait_stream(stream)
-                torch.cuda.synchronize(self.device)
-                verify_graph = None
-                verify_pre_graph = None
-                verify_post_graph = None
-                if self._split_layer is not None:
-                    verify_pre_graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(verify_pre_graph, stream=stream):
-                        self._run_verify_pre(state)
-                    verify_post_graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(verify_post_graph, stream=stream):
-                        self._run_verify_post(state)
-                else:
-                    verify_graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(verify_graph, stream=stream):
-                        self._run_verify(state)
-                draft_graph = None
+                torch.cuda.current_stream(draft_device).wait_stream(draft_stream)
+                torch.cuda.synchronize(draft_device)
                 if self.dflash2:
-                    draft_graph = torch.cuda.CUDAGraph()
-                    draft_kwargs = (
-                        {"embed_buf": self.draft_emb_buf}
-                        if self.draft_emb_buf is not None
-                        else {}
-                    )
-                    with torch.cuda.graph(draft_graph, stream=stream):
+                    with torch.cuda.graph(draft_graph, stream=draft_stream):
                         tokens = self.draft.forward_block(
                             self.draft_state,
                             model.embed_tokens,
@@ -2829,64 +2965,94 @@ class _Qwen4SpecRunner:
                     self.commit_graphs.clear()
                     for keep in range(1, self.m + 1):
                         graph_commit = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(graph_commit, stream=stream):
+                        with torch.cuda.graph(graph_commit, stream=draft_stream):
                             self.draft.commit_taps(
                                 self.draft_state, self.taps_buf[:keep], self.commit_pos
                             )
                         self.commit_graphs[keep] = graph_commit
                 else:
-                    draft_graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(draft_graph, stream=stream):
+                    with torch.cuda.graph(draft_graph, stream=draft_stream):
                         self._run_draft(self.mtp_state)
-                rollback_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-                for keep in range(1, self.m):
-                    for layer_id in self.ple_buffers:
-                        model.layers[layer_id].ple._graph_emb = self.ple_buffers[layer_id][:keep]
-                    with torch.cuda.stream(stream):
-                        for _ in range(1):
+            rollback_graphs: dict[int, dict[torch.device, torch.cuda.CUDAGraph]] = {}
+            for keep in range(1, self.m):
+                for layer_id in self.ple_buffers:
+                    model.layers[layer_id].ple._graph_emb = self.ple_buffers[layer_id][:keep]
+                graphs: dict[torch.device, torch.cuda.CUDAGraph] = {}
+                for device in self.devices:
+                    stream = self.streams[device]
+                    with torch.cuda.device(device):
+                        stream.wait_stream(torch.cuda.current_stream(device))
+                        with torch.cuda.stream(stream):
+                            for _ in range(1):
+                                self._run_rollback_ops(
+                                    keep,
+                                    scratch,
+                                    self.snap_gdn,
+                                    self.snap_ple,
+                                    self.recorder,
+                                    device=device,
+                                )
+                        torch.cuda.current_stream(device).wait_stream(stream)
+                        torch.cuda.synchronize(device)
+                        graph_rb = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph_rb, stream=stream):
                             self._run_rollback_ops(
-                                keep, scratch, self.snap_gdn, self.snap_ple, self.recorder
+                                keep,
+                                state,
+                                self.snap_gdn,
+                                self.snap_ple,
+                                self.recorder,
+                                device=device,
                             )
-                    torch.cuda.current_stream(self.device).wait_stream(stream)
-                    torch.cuda.synchronize(self.device)
-                    graph_rb = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph_rb, stream=stream):
-                        self._run_rollback_ops(keep, state, self.snap_gdn, self.snap_ple, self.recorder)
-                    rollback_graphs[keep] = graph_rb
-                    for layer_id in self.ple_buffers:
-                        model.layers[layer_id].ple._graph_emb = None
-            self.verify_graph = verify_graph
-            self.verify_pre_graph = verify_pre_graph
-            self.verify_post_graph = verify_post_graph
+                    graphs[device] = graph_rb
+                rollback_graphs[keep] = graphs
+                for layer_id in self.ple_buffers:
+                    model.layers[layer_id].ple._graph_emb = None
             self.draft_graph = draft_graph
             self.rollback_graphs = rollback_graphs
+            if len(self.stages) == 1:
+                self.verify_graph = self.stages[0].graph
+                self.verify_pre_graph = None
+                self.verify_post_graph = None
+            else:
+                self.verify_graph = None
+                self.verify_pre_graph = self.stages[0].graph
+                self.verify_post_graph = self.stages[-1].graph
         finally:
             for layer_id in self.ple_buffers:
                 model.layers[layer_id].ple._graph_emb = None
             scratch = None
 
-    def _snapshot_gpu(self, state: Qwen4State) -> None:
+    def _snapshot_gpu(self, state: Qwen4State, device: torch.device | None = None) -> None:
         if self.snap_gdn:
             conv_dst: list[torch.Tensor] = []
             rec_dst: list[torch.Tensor] = []
             conv_src: list[torch.Tensor] = []
             rec_src: list[torch.Tensor] = []
             for layer_id, (conv_snap, rec_snap) in self.snap_gdn.items():
+                if device is not None and conv_snap.device != device:
+                    continue
                 entry = state.layers[layer_id].gdn
                 assert entry is not None
                 conv_dst.append(conv_snap)
                 rec_dst.append(rec_snap)
                 conv_src.append(entry.conv_state)
                 rec_src.append(entry.recurrent)
-            torch._foreach_copy_(conv_dst, conv_src)
-            torch._foreach_copy_(rec_dst, rec_src)
+            if conv_dst:
+                torch._foreach_copy_(conv_dst, conv_src)
+                torch._foreach_copy_(rec_dst, rec_src)
         if self.snap_ple:
+            ple_dst: list[torch.Tensor] = []
             ple_src: list[torch.Tensor] = []
-            for layer_id in self.snap_ple:
+            for layer_id, conv_snap in self.snap_ple.items():
+                if device is not None and conv_snap.device != device:
+                    continue
                 entry = state.layers[layer_id].ple
                 assert entry is not None
+                ple_dst.append(conv_snap)
                 ple_src.append(entry.conv_state)
-            torch._foreach_copy_(list(self.snap_ple.values()), ple_src)
+            if ple_dst:
+                torch._foreach_copy_(ple_dst, ple_src)
 
     def _snapshot_history(self) -> None:
         for layer_id in self.snap_ple:
@@ -2905,10 +3071,13 @@ class _Qwen4SpecRunner:
         snap_gdn: dict[int, tuple[torch.Tensor, torch.Tensor]],
         snap_ple: dict[int, torch.Tensor],
         recorder: _VerifyRecorder,
+        device: torch.device | None = None,
     ) -> None:
         model = self.model
         gdn_entries: list[tuple[int, Qwen4GDN, _GDNState]] = []
         for layer_id in snap_gdn:
+            if device is not None and model.layers[layer_id].device != device:
+                continue
             gdn = model.layers[layer_id].linear_attn
             entry = state.layers[layer_id].gdn
             assert gdn is not None and entry is not None
@@ -2958,6 +3127,8 @@ class _Qwen4SpecRunner:
                         initial_state=entry.recurrent,
                     )
         for layer_id, conv_snap in snap_ple.items():
+            if device is not None and model.layers[layer_id].device != device:
+                continue
             ple = model.layers[layer_id].ple
             entry = state.layers[layer_id].ple
             assert ple is not None and entry is not None
@@ -2968,9 +3139,11 @@ class _Qwen4SpecRunner:
     def _rollback(self, keep: int, ids_host: list[int]) -> None:
         state = self.state
         if keep < self.m:
-            graph_rb = self.rollback_graphs.get(keep)
-            if graph_rb is not None:
-                graph_rb.replay()
+            graphs = self.rollback_graphs.get(keep)
+            if graphs:
+                for device, graph_rb in graphs.items():
+                    with self._stream_ctx(device):
+                        graph_rb.replay()
             else:
                 self._run_rollback_ops(
                     keep, state, self.snap_gdn, self.snap_ple, self.recorder
@@ -2997,15 +3170,15 @@ class _Qwen4SpecRunner:
             assert self.draft_state is not None
             old_len = self.state.seq_len
             n = len(prompt_ids)
-            taps = torch.empty(n, self.tap_cols, dtype=self.dtype, device=self.device)
+            taps = torch.empty(n, self.tap_cols, dtype=self.dtype, device=self.draft_device)
             logits = self.model.forward(ids, self.state, tap_out=taps)
             self.draft.commit_taps(self.draft_state, taps, old_len)
             return int(torch.argmax(logits[-1]).item())
         logits, hidden = self.model.forward(ids, self.state, return_hidden=True)
         n = len(prompt_ids)
         if n > 1:
-            tokens = torch.tensor(prompt_ids[1:], dtype=torch.int64, device=self.device)
-            positions = torch.arange(0, n - 1, dtype=torch.int64, device=self.device)
+            tokens = torch.tensor(prompt_ids[1:], dtype=torch.int64, device=self.head_device)
+            positions = torch.arange(0, n - 1, dtype=torch.int64, device=self.head_device)
             self.mtp.kv_only(
                 self.model.embed_tokens,
                 tokens,
@@ -3032,40 +3205,52 @@ class _Qwen4SpecRunner:
                 gathered = np.concatenate(
                     [anchor_gathers[layer_id], ple._host_gather(rest)], axis=0
                 )
-                buffer.copy_(ple._to_device_embedding(gathered))
+                with self._stream_ctx(buffer.device):
+                    buffer.copy_(ple._to_device_embedding(gathered))
             else:
                 contexts = torch.stack(
                     [full[0 : self.m], full[1 : self.m + 1], full[2 : self.m + 2]], dim=-1
                 ).contiguous()
-                buffer.copy_(ple._embedding(contexts))
+                with self._stream_ctx(buffer.device):
+                    buffer.copy_(ple._embedding(contexts))
 
     def _round(self, anchor: int) -> tuple[int, list[list[int]], list[int], list[int]]:
         state = self.state
         old_pos = state.seq_len
-        self.ids_buf[0].fill_(anchor)
+        embed_device = self.embed_device
+        draft_device = self.draft_device
+        with self._stream_ctx(embed_device):
+            self.ids_buf[0].fill_(anchor)
         if self.dflash2:
             assert self.draft_graph is not None
-            self.draft_ids[0].fill_(anchor)
-            if self.draft_emb_buf is not None:
-                assert self.draft_emb_pin is not None
-                self.draft_emb_pin[0].copy_(self.model.embed_tokens[anchor])
-                self.draft_emb_buf[0].copy_(self.draft_emb_pin[0], non_blocking=True)
-            self.draft_prefix.fill_(old_pos)
-            self.draft_graph.replay()
-            self.ids_buf[1 : 1 + self.drafts].copy_(self.draft_tokens)
-        else:
-            self.draft_tok_in.fill_(anchor)
-            self.draft_hc_in.copy_(self.pending_hc)
-            start_cell = old_pos - 1
-            for j in range(self.drafts):
-                cell = start_cell + j
-                self.draft_pos.fill_(cell)
-                self.mtp_state.attn.seq_lens.fill_(cell + 1)
-                assert self.draft_graph is not None
+            with self._stream_ctx(draft_device):
+                self.draft_ids[0].fill_(anchor)
+                if self.draft_emb_buf is not None:
+                    if self.draft_emb_pin is not None:
+                        self.draft_emb_pin[0].copy_(self.model.embed_tokens[anchor])
+                        self.draft_emb_buf[0].copy_(self.draft_emb_pin[0], non_blocking=True)
+                    else:
+                        self.draft_emb_buf[0].copy_(self.model.embed_tokens[anchor])
+                self.draft_prefix.fill_(old_pos)
                 self.draft_graph.replay()
-                self.ids_buf[1 + j : 2 + j].copy_(self.draft_tok_out)
-                self.draft_tok_in.copy_(self.draft_tok_out)
-                self.draft_hc_in.copy_(self.draft_hc_out)
+                self._draft_event.record(self.streams[draft_device])
+            with self._stream_ctx(embed_device):
+                self.streams[embed_device].wait_event(self._draft_event)
+                self.ids_buf[1 : 1 + self.drafts].copy_(self.draft_tokens)
+        else:
+            with self._stream_ctx(draft_device):
+                self.draft_tok_in.fill_(anchor)
+                self.draft_hc_in.copy_(self.pending_hc)
+                start_cell = old_pos - 1
+                for j in range(self.drafts):
+                    cell = start_cell + j
+                    self.draft_pos.fill_(cell)
+                    self.mtp_state.attn.seq_lens.fill_(cell + 1)
+                    assert self.draft_graph is not None
+                    self.draft_graph.replay()
+                    self.ids_buf[1 + j : 2 + j].copy_(self.draft_tok_out)
+                    self.draft_tok_in.copy_(self.draft_tok_out)
+                    self.draft_hc_in.copy_(self.draft_hc_out)
         # Overlap the anchor's PLE host gather with the draft graph's GPU time.
         anchor_gathers: dict[int, np.ndarray] = {}
         for layer_id in self.ple_buffers:
@@ -3077,27 +3262,55 @@ class _Qwen4SpecRunner:
                     [[int(hist[0]), int(hist[1]), int(anchor)]], dtype=torch.int64
                 )
                 anchor_gathers[layer_id] = ple._host_gather(ctx0)
+        # Wait for the draft -> ids_buf copy before reading the ids on the host.
+        self.streams[embed_device].synchronize()
         ids_host = self.ids_buf.cpu().tolist()
         if self.emb_buf is not None:
             assert self.emb_pin is not None
             ids_t = torch.tensor(ids_host, dtype=torch.int64)
             self.emb_pin.copy_(self.model.embed_tokens.index_select(0, ids_t))
-            self.emb_buf.copy_(self.emb_pin, non_blocking=True)
+            with self._stream_ctx(embed_device):
+                self.emb_buf.copy_(self.emb_pin, non_blocking=True)
         self._snapshot_history()
-        self.pos_buf.copy_(self._arange_m + old_pos)
-        self.multi_seq_lens.copy_(self._arange_m_i32 + (old_pos + 1))
-        if self._split_layer is not None:
-            # Run the pre-PLE layers first so the remaining tokens' PLE host
-            # gather overlaps their GPU work, then run the PLE layer onward.
-            assert self.verify_pre_graph is not None and self.verify_post_graph is not None
-            self.verify_pre_graph.replay()
-            self._fill_ple_buffers(ids_host, anchor_gathers)
-            self.verify_post_graph.replay()
-        else:
-            self._fill_ple_buffers(ids_host, anchor_gathers)
-            assert self.verify_graph is not None
-            self.verify_graph.replay()
-        vals = torch.stack([self.pred_buf, self.ids_buf], dim=1).cpu().tolist()
+        prev_event: torch.cuda.Event | None = None
+        prev_buf: torch.Tensor | None = None
+        last_stream: torch.cuda.Stream | None = None
+        for stage_index, stage in enumerate(self.stages):
+            if stage_index == self._ple_fill_stage:
+                # When a pre-PLE graph was queued first, the remaining tokens'
+                # PLE host gather overlaps its GPU work; the next graph follows.
+                self._fill_ple_buffers(ids_host, anchor_gathers)
+            device = stage.device
+            stream = self.streams[device]
+            with self._stream_ctx(device):
+                if stage.group_start and stage_index > 0:
+                    assert prev_event is not None and prev_buf is not None
+                    stream.wait_event(prev_event)
+                    self.hidden_in[device].copy_(prev_buf)
+                self._pos_bufs[device].copy_(self._arange_by_device[device] + old_pos)
+                self._multi_seq_lens[device].copy_(
+                    self._arange_i32_by_device[device] + (old_pos + 1)
+                )
+                assert stage.graph is not None
+                stage.graph.replay()
+            if stage_index < len(self.stages) - 1:
+                event = self._stage_events[stage_index]
+                event.record(stream)
+                prev_event = event
+                prev_buf = self.stage_bufs[stage_index]
+            last_stream = stream
+        assert last_stream is not None
+        last_stream.synchronize()
+        if self.remote_taps:
+            hidden = self.model.config.hidden_size
+            with self._stream_ctx(draft_device):
+                for device, pairs in self.remote_tap_map.items():
+                    src = self.remote_taps[device]
+                    for slot, local in pairs:
+                        self.taps_buf[:, slot * hidden : (slot + 1) * hidden].copy_(
+                            src[:, local * hidden : (local + 1) * hidden]
+                        )
+        vals = torch.stack([self.pred_buf.cpu(), self.ids_buf.cpu()], dim=1).tolist()
         accepted = 0
         for j in range(self.drafts):
             if vals[j][0] == vals[j + 1][1]:
@@ -3127,41 +3340,45 @@ class _Qwen4SpecRunner:
         else:
             self._rollback(self.m, ids_host)
         self.state.seq_len = old_pos + keep
-        for entry in self.state.layers:
+        for layer_id, layer in enumerate(self.model.layers):
+            entry = self.state.layers[layer_id]
             if entry.attn is not None:
-                entry.attn.seq_lens.fill_(old_pos + keep)
+                with self._stream_ctx(layer.device):
+                    entry.attn.seq_lens.fill_(old_pos + keep)
         if self.dflash2:
             # Every token kept in the main state also becomes draft context: its
             # target taps project into the draft KV cache at the same position.
             assert self.draft_state is not None and self.taps_buf is not None
             graph_commit = self.commit_graphs.get(keep)
             if graph_commit is not None:
-                self.commit_pos.fill_(old_pos)
-                graph_commit.replay()
+                with self._stream_ctx(self.draft_device):
+                    self.commit_pos.fill_(old_pos)
+                    graph_commit.replay()
                 self.draft_state.length = old_pos + keep
             else:
                 self.draft.commit_taps(self.draft_state, self.taps_buf[:keep], old_pos)
         elif advance_mtp:
             # Accepted drafts replace the MTP-internal K/V with main-model hidden
             # states; the next anchor pairs with the last accepted main hidden.
-            if accepted > 0:
-                tokens = self.ids_buf[1 : 1 + accepted]
-                hc_in = self.hidden_buf[:accepted].contiguous()
-                positions = torch.arange(
-                    old_pos, old_pos + accepted, dtype=torch.int64, device=self.device
-                )
-                self.mtp.kv_only(
-                    self.model.embed_tokens, tokens, hc_in, positions, self.mtp_state
-                )
-            self.pending_hc.copy_(self.hidden_buf[accepted : accepted + 1].contiguous())
-            self.draft_tok_in.fill_(next_tok)
+            with self._stream_ctx(self.head_device):
+                if accepted > 0:
+                    tokens = self.ids_buf[1 : 1 + accepted]
+                    hc_in = self.hidden_buf[:accepted].contiguous()
+                    positions = torch.arange(
+                        old_pos, old_pos + accepted, dtype=torch.int64, device=self.head_device
+                    )
+                    self.mtp.kv_only(
+                        self.model.embed_tokens, tokens, hc_in, positions, self.mtp_state
+                    )
+                self.pending_hc.copy_(self.hidden_buf[accepted : accepted + 1].contiguous())
+                self.draft_tok_in.fill_(next_tok)
 
     def _fallback_step(self, token: int) -> int:
         ids = torch.tensor([token], dtype=torch.int64)
         if self.dflash2:
             assert self.draft_state is not None
             old_len = self.state.seq_len
-            taps = torch.empty(1, self.tap_cols, dtype=self.dtype, device=self.device)
+            taps = torch.empty(1, self.tap_cols, dtype=self.dtype, device=self.draft_device)
             logits = self.model.forward(ids, self.state, tap_out=taps)
             self.draft.commit_taps(self.draft_state, taps, old_len)
             return int(torch.argmax(logits[-1]).item())
@@ -3218,6 +3435,8 @@ class _Qwen4SpecRunner:
         return generated
 
     def close(self) -> None:
+        for stage in self.stages:
+            stage.graph = None
         self.verify_graph = None
         self.verify_pre_graph = None
         self.verify_post_graph = None
@@ -3333,8 +3552,6 @@ class Qwen4ForCausalLM(nn.Module):
         if dflash2_config is not None:
             if not quantized:
                 raise ValueError("DFlash2 draft model requires quantized=True")
-            if len(self.devices) != 1:
-                raise ValueError("DFlash2 draft model requires a single device")
             if mtp:
                 raise ValueError("MTP and DFlash2 draft heads cannot be enabled together")
             if dflash2_config.hidden_size != config.hidden_size:
@@ -3855,7 +4072,7 @@ class Qwen4ForCausalLM(nn.Module):
         if dflash2:
             if self.dflash2 is None or self.hybrid_moe:
                 return None
-            if len(self.devices) != 1 or self.devices[0].type != "cuda":
+            if not self.devices or not all(device.type == "cuda" for device in self.devices):
                 return None
             max_drafts = self.dflash2.config.num_draft_tokens
             if dflash2_drafts is None:

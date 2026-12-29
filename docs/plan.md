@@ -1424,3 +1424,34 @@ draft 数（默认 `min(3, max_drafts)`）。与 `--mtp-steps` 互斥（同时�
 - 后续仍可挖的空间：MoE `grouped_gemm_w4a8` 用 128-bit 权重读取（当前 4B/lane）冲击 ~0.5 ms；
   `HcMixDown` split=64 的 partial 写入与 reduce 可调优；MoE cache 槽位受 16 GB 显存限制，
   misses/round 仍决定真实轮次波动。
+
+### 20.10 双卡 DFlash2 投机解码（verify/rollback 跨卡拆分）
+
+在 §20.8–20.9 的单卡 `--expert-cache` DFlash2 基础上，把 `_Qwen4SpecRunner` 从单设备推广到双卡按层切分
+（3080 Ti 12GB `cuda:0` 16 层 + 5070 Ti 16GB `cuda:1` 24 层），并新增 `--dense-quantized` CLI 开关
+（双卡非 expert-cache 路径把 dense 线性层加载时转 W8A8 int8）。
+
+- **verify 图按设备分段**：`_Qwen4SpecRunner` 构造 `layer_groups`（连续设备层组）与 `stages`（每设备组
+  一个图段，另在首个 host PLE 层前再切一段使 PLE host gather 与 pre 图重叠），每段独立 `CUDAGraph`
+  捕获于该设备专用 stream；跨卡 hidden 用 `hidden_in[device]` staging + CUDA event（`stream.wait_event`
+  后 `copy_`）在 host 循环中传递，不在 graph 内做跨卡拷贝；`pos_buf` / `multi_seq_lens` /
+  `_arange_m` 按设备各一份；`_snapshot_gpu`、`_VerifyRecorder.flush`、`_run_rollback_ops` 的
+  `torch._foreach_copy_` 全部按设备分组（`_foreach_copy_` 要求同设备）。
+- **draft / commit / lm_head 在最后一张卡**：`embed_tokens` 在首卡时用 `draft_emb_buf`（末卡）承接
+  block 嵌入（首卡 mask 行初始化 + 每轮跨卡 copy anchor 行）；tap 捕获层若不在 draft 卡则写本地
+  `remote_taps` 并在 verify 后拷入 `taps_buf`（当前 16/24 切分下 capture 层 `[20,24,28,32,36]` 全在
+  cuda:1，无 remote tap；tiny 2/2 切分覆盖该路径）；rollback 图按 `keep` × 设备分别捕获，回放时两卡
+  可并行；`_commit` 的 attn `seq_lens` fill / MTP `kv_only` 等 eager 操作在对应设备 stream 上执行以保持
+  与 graph 回放的顺序。MTP 仍限单设备。
+- **`--dense-quantized`**：双卡非 expert-cache 路径原本 dense 为 bf16（单 token ~5 GB 权重读，47 tok/s
+  端到端）；转 W8A8 后普通双卡 decode 稳态中位数 **9.08 ms/token（~110 tok/s）**，显存
+  7.86 / 10.82 GiB（`_ref/bench_dual_gpu.py`）。
+- **实测（双卡 + `--dense-quantized --preload-ple`，k=3，`_ref/diag_dual_spec.py`）**：
+  `_round+_commit` **15.15–15.44 ms/round**（单卡 expert-cache 同脚本 21.39 ms/round，约 −28%）；
+  2.38–3.50 tok/round → **~157–227 tok/s**（code prompt 接受率高时 226.7 tok/s；greedy 输出受 MoE
+  atomicAdd 影响跨运行波动，plain vs spec 不保证逐位一致）；verify 主体（stage 0 后两段）11.3–11.5 ms、
+  draft+ids ~0.3 ms、PLE fill ~0.7–0.8 ms、commit ~0.5–0.6 ms、runner 捕获 ~90–96 ms；显存
+  allocated 7.88 / 11.24 GiB、峰值 8.05 / 11.41 GiB。真实 CLI 128 token 端到端 1.80 s / 78 token
+  （43.3 tok/s，含双卡 prefill ~0.63 s 与捕获 ~0.1 s）。
+- **测试**：新增 `test_qwen4_dflash2_multidevice_tiny`（2 卡 tiny 模型 2/2 层切分，覆盖 remote tap、
+  跨卡 hidden、rollback/commit，spec 与 plain greedy 逐位一致）；原 `test_qwen4.py` 全套通过。

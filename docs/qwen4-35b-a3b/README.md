@@ -51,6 +51,10 @@ block layout 跳过 `moe_align_block_size`，rotary 缓存预建静态查表（�
 峰值 9.24 / 12.86 GiB；PLE 表常驻宿主机 mmap。`--reasoning-effort off` 示例输出：
 "杭州是一座将千年江南韵味与现代都市活力交融的城市，以西湖的诗意山水、深厚的南宋文脉和蓬勃的数字经济而闻名于世。"
 
+加 `--dense-quantized`（dense 线性层加载时转 W8A8 int8）后，双卡普通贪心 decode 稳态中位数
+**9.08 ms/token（~110 tok/s）**（均值 10.6 ms，Windows 宿主抖动），显存 7.86 / 10.82 GiB；再叠加
+DFlash2 投机解码见下文"双卡层切分 + DFlash2"。
+
 ## 单卡 CPU+GPU 混合 MoE（如单张 5070 Ti 16GB）
 
 `--hybrid-moe` 让每层热点路由专家常驻 GPU（`--gpu-experts auto` 按可用显存自动计算槽位，RTX 5070 Ti
@@ -131,7 +135,7 @@ python examples/run_qwen4.py --devices cuda:1 --expert-cache --preload-ple --mtp
 除 MTP 外，可加载独立的 Qwen4 DFlash2 draft 模型（5 层、block_size 8、target_layer_ids
 `[19, 23, 27, 31, 35]`；本机路径
 `D:\work2026\seppia\work\modelscope\Qwen4-35B-A3B\DFlash2`）做多 token 投机解码，与 `--mtp-steps`
-互斥（需单设备、贪心；`temperature > 0` 回退普通采样）：
+互斥（贪心；`temperature > 0` 回退普通采样；支持单卡 expert-cache 与双卡层切分）：
 
 ```bash
 python examples/run_qwen4.py --devices cuda:1 --expert-cache --preload-ple \
@@ -171,6 +175,31 @@ python examples/run_qwen4.py --devices cuda:1 --expert-cache --preload-ple \
   时的 KV 布局错误（缓存布局 `(num_blocks, Hk, block_size, D)`），修复后 GQA decode/verify 正确性由
   tiny 测试覆盖。真实模型 greedy 输出同样不保证与 plain 逐位一致（MoE atomicAdd 导致跨运行波动）。
 
+### 双卡层切分 + DFlash2（3080 Ti 12GB + 5070 Ti 16GB）
+
+```bash
+python examples/run_qwen4.py --devices cuda:0,cuda:1 --dense-quantized --preload-ple \
+  --dflash2-path "D:\work2026\seppia\work\modelscope\Qwen4-35B-A3B\DFlash2" \
+  --prompt "用三句话介绍一下杭州的历史文化和现代发展。" --reasoning-effort off --max-new-tokens 128
+```
+
+- 实现：verify 图按设备分组拆分（16 / 24 层切分时为 cuda:0 的 layers 0–15 与 cuda:1 的
+  layers 16–39+head），并在首个 host PLE 层（layer 1）前再切一段让 PLE host gather 与 pre 图重叠；
+  跨卡 hidden 通过每设备专用 stream + CUDA event 与 `hidden_in` staging buffer 传递（不在 graph 内做
+  跨卡拷贝）；draft / commit / lm_head 位于最后一张卡，`embed_tokens` 在第一张卡时用 `draft_emb_buf`
+  传递 block 嵌入；tap 捕获层若不在 draft 卡则写本地 `remote_taps` 并在 verify 后拷入 `taps_buf`；
+  rollback 图按 `keep` × 设备分别捕获（两卡可并行回放），recorder flush / snapshot / rollback 的
+  `torch._foreach_copy_` 均按设备分组。仅 MTP 仍限单设备。
+- 实测（`--dense-quantized --preload-ple`，16 / 24 层切分，k=3）：稳态 `_round+_commit`
+  **15.15–15.44 ms/round**（单卡 expert-cache 同脚本 21.39 ms/round）；按 draft 接受率
+  2.38–3.50 tok/round 对应 **~157–227 tok/s**（code prompt 接受率高时 226.7 tok/s；greedy 输出受
+  MoE atomicAdd 影响跨运行波动）；verify 主体（stage 0 后的 cuda:0+cuda:1 两段）11.3–11.5 ms，
+  draft+ids ~0.3 ms、PLE fill ~0.7–0.8 ms、commit ~0.5–0.6 ms、runner 捕获 ~90–96 ms；
+  显存 allocated 7.88 / 11.24 GiB、峰值 8.05 / 11.41 GiB。`--dense-quantized` 普通双卡 decode 中位数
+  9.08 ms/token（~110 tok/s）。
+- 测试：新增 `test_qwen4_dflash2_multidevice_tiny`（2 卡 tiny 模型：2/2 层切分、tap 跨卡 remote_taps、
+  跨卡 hidden 传递、rollback/commit 与 plain greedy 逐位一致）。
+
 ## 说明
 
 - PLE n-gram 表（128 个 shard 的 int8 权重 + group-32 scale）常驻宿主机 mmap，不占显存；
@@ -180,7 +209,8 @@ python examples/run_qwen4.py --devices cuda:1 --expert-cache --preload-ple \
   checkpoint 中为 bf16，expert-cache 模式加载时会把其中 dense 线性层转成 per-row symmetric int8 W8A8；
   DFlash2 + expert-cache 单卡模式还会把 embed 表放 host RAM 以换取更多专家槽位；
 - 仅支持单序列文本生成；序列长度上限 2051（QSA 稀疏索引器路径未实现，超过报错）；
-- 2 卡（如 3080 Ti 12GB + 5070 Ti 16GB）按显存自动切分（16 / 24 层）；
+- 2 卡（如 3080 Ti 12GB + 5070 Ti 16GB）按显存自动切分（16 / 24 层）；`--dense-quantized` 可把 dense
+  线性层转 W8A8（双卡普通 decode ~110 tok/s），双卡也支持 DFlash2 投机解码（~157–227 tok/s）；
 - 单卡显存不足时有两种单卡 MoE 路径（均需 `quantized=True` 且单设备）：
   - `--expert-cache`（推荐）：全部专家在 pinned host，GPU LRU 槽位缓存，decode ~100 tok/s（DFlash2 投机 ~135–145 tok/s）；
   - `--hybrid-moe`：热点专家常驻 GPU、冷专家 CPU 计算并动态重平衡，decode ~30 tok/s，与全 CPU 路径

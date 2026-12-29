@@ -66,6 +66,11 @@ def parse_args() -> argparse.Namespace:
         help="read PLE n-gram tables into OS page cache at load time (slower load, avoids disk faults per token)",
     )
     parser.add_argument(
+        "--dense-quantized",
+        action="store_true",
+        help="quantize dense linears (GDN projections, o_proj, shared expert, lm_head) to W8A8 int8 on load",
+    )
+    parser.add_argument(
         "--mtp-steps",
         type=int,
         default=0,
@@ -146,11 +151,6 @@ def main() -> None:
         )
     if args.dflash2_path and args.mtp_steps > 0:
         raise SystemExit("--dflash2-path and --mtp-steps cannot be used together")
-    if args.dflash2_path and len(devices) != 1:
-        raise SystemExit(
-            "--dflash2-path requires a single CUDA device, e.g. "
-            "--devices cuda:1 --expert-cache --dflash2-path D:\\models\\Qwen4-35B-A3B-DFlash2"
-        )
     dflash2_config = None
     if args.dflash2_path:
         dflash2_config = DFlash2Config.from_pretrained(args.dflash2_path)
@@ -165,6 +165,7 @@ def main() -> None:
         quantized=True,
         gpu_experts=gpu_experts,
         expert_cache=args.expert_cache,
+        dense_quantized=True if args.dense_quantized else None,
         mtp=args.mtp_steps > 0,
         dflash2_config=dflash2_config,
         dflash2_quantized=bool(dflash2_config is not None and not args.dflash2_bf16),

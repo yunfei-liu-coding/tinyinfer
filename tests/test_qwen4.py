@@ -364,7 +364,7 @@ def _fill_quantized_tiny(model: Qwen4ForCausalLM, device: torch.device, seed: in
                 ple.ngram_table = torch.nn.Parameter(
                     torch.randn(ple.padded_vocab, ple.head_dim, generator=generator)
                     .mul(0.05)
-                    .to(device=device, dtype=torch.bfloat16),
+                    .to(device=ple.device, dtype=torch.bfloat16),
                     requires_grad=False,
                 )
         quant_gen = torch.Generator().manual_seed(seed + 1000)
@@ -1001,6 +1001,65 @@ def test_qwen4_dflash2_speculative_tiny() -> None:
     )
     assert w8 == plain
 
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def test_qwen4_dflash2_multidevice_tiny() -> None:
+    if not (torch.cuda.is_available() and torch.cuda.device_count() >= 2):
+        try:
+            import pytest
+
+            pytest.skip("multi-device DFlash2 test needs two GPUs")
+        except ImportError:
+            return
+    from tinyinfer.models.qwen4 import Qwen4ForCausalLM as Model
+
+    devices = [torch.device("cuda:0"), torch.device("cuda:1")]
+    raw = dict(TINY_RAW_CONFIG)
+    raw["indexer_budget"] = 64
+    config = Qwen4Config.from_dict({"text_config": raw})
+    draft_config = DFlash2Config.from_dict(DFLASH2_TINY_RAW)
+    model = Model(
+        config,
+        dtype=torch.bfloat16,
+        devices=devices,
+        quantized=True,
+        dense_quantized=True,
+        dflash2_config=draft_config,
+    ).eval()
+    _fill_quantized_tiny(model, devices[0], seed=0)
+    _fill_dflash2(model.dflash2, seed=7)
+    layer_devices = {layer.device for layer in model.layers}
+    assert layer_devices == set(devices)
+    prompt = torch.tensor([5, 2, 17, 33, 9, 11, 4, 8, 6], dtype=torch.int64)
+    plain_state = model.new_state()
+    plain = model.generate(prompt, max_new_tokens=10, eos_token_ids=(), state=plain_state)
+    spec_state = model.new_state()
+    spec = model.generate(
+        prompt, max_new_tokens=10, eos_token_ids=(), state=spec_state, dflash2=True
+    )
+    assert spec == plain
+    runner = model._spec_runner
+    assert runner is not None and len(runner.devices) == 2
+    assert runner.draft_device == devices[-1]
+    # Continue from the speculative state: tail tokens must match plain decode.
+    tail_plain = model.generate(
+        torch.tensor([plain[-1]], dtype=torch.int64),
+        max_new_tokens=3,
+        eos_token_ids=(),
+        state=plain_state,
+    )
+    tail_spec = model.generate(
+        torch.tensor([spec[-1]], dtype=torch.int64),
+        max_new_tokens=3,
+        eos_token_ids=(),
+        state=spec_state,
+        dflash2=True,
+    )
+    assert tail_spec == tail_plain
+    runner.close()
     del model
     gc.collect()
     torch.cuda.empty_cache()

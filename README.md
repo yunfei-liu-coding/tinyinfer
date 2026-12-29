@@ -21,7 +21,8 @@
 |---|---|---|
 | Qwen3.5-4B | bf16 | 82 tok/s（decode） |
 | Qwen3.5-4B | W8A8 int8 | 130 tok/s（现场量化） |
-| Qwen4-35B-A3B | W4A8 | 50–56 tok/s（decode，CUDA Graph，2 卡：3080 Ti + 5070 Ti） |
+| Qwen4-35B-A3B | W4A8 | 50–56 tok/s（decode，CUDA Graph，2 卡：3080 Ti + 5070 Ti；`--dense-quantized` ~110 tok/s 中位数） |
+| Qwen4-35B-A3B | W4A8 + dense W8A8 + DFlash2（3 draft） | ~157–227 tok/s（贪心投机 decode，2 卡按层切分，15.2–15.4 ms/round，2.38–3.50 tok/round） |
 | Qwen4-35B-A3B | W4A8 + GPU 专家缓存 | ~100 tok/s（decode，单张 5070 Ti 16GB，177/256 GPU LRU 槽位，94.6% 命中） |
 | Qwen4-35B-A3B | W4A8 + GPU 专家缓存 + MTP（1 draft） | ~95 tok/s（贪心投机 decode，单张 5070 Ti 16GB，165/256 槽位，平均 +6–8%） |
 | Qwen4-35B-A3B | W4A8 + GPU 专家缓存 + DFlash2（3 draft） | ~135–145 tok/s（贪心投机 decode，单张 5070 Ti 16GB，183/256 槽位 + host embed + 热专家种子；hit 95–98%；k=4 ~130–135 tok/s；warm verify 11.2–11.9 ms） |
@@ -95,6 +96,11 @@ python examples/run_qwen4.py --devices cuda:1 --expert-cache --preload-ple --mtp
 python examples/run_qwen4.py --devices cuda:1 --expert-cache --preload-ple \
   --dflash2-path "D:\work2026\seppia\work\modelscope\Qwen4-35B-A3B\DFlash2" \
   --raw-prompt --prompt "The capital of France is" --max-new-tokens 64
+
+# 双卡按层切分（3080 Ti + 5070 Ti）：dense W8A8 + DFlash2（~157–227 tok/s）
+python examples/run_qwen4.py --devices cuda:0,cuda:1 --dense-quantized --preload-ple \
+  --dflash2-path "D:\work2026\seppia\work\modelscope\Qwen4-35B-A3B\DFlash2" \
+  --prompt "用三句话介绍一下杭州的历史文化和现代发展。" --reasoning-effort off --max-new-tokens 128
 ```
 
 `--model-path`（默认 `D:\models\Qwen4-35B-A3B-w4a8`）、`--devices`（默认 `cuda:0,cuda:1`）、
@@ -104,8 +110,10 @@ OS page cache，显著降低 decode 缺页）、`--hybrid-moe`（单卡 CPU+GPU 
 冷专家在 CPU 计算）、`--gpu-experts N`（每层 GPU 槽位数，`auto` 为按显存自动计算，hybrid 模式下 0 为
 全部在 CPU 计算）、`--mtp-steps N`（MTP 贪心投机解码，每轮提议 N 个 draft token；加载 checkpoint
 `mtp.*` 权重，需单设备，`temperature > 0` 自动回退普通采样；当前 checkpoint 无 DFlash2 draft 权重）、
-`--dflash2-path DIR`（加载独立 DFlash2 draft 模型做贪心投机解码，与 `--mtp-steps` 互斥，需单设备；
-`--dflash2-bf16` 保留 bf16，`--dflash2-drafts N` 每轮 draft 数默认 3）、
+`--dflash2-path DIR`（加载独立 DFlash2 draft 模型做贪心投机解码，与 `--mtp-steps` 互斥；支持单卡
+expert-cache 或双卡层切分（verify/rollback 按设备分段捕获、跨卡 hidden 经事件+staging 传递）；
+`--dflash2-bf16` 保留 bf16，`--dflash2-drafts N` 每轮 draft 数默认 3）、`--dense-quantized`（加载时把
+dense 线性层转 W8A8 int8，双卡非 expert-cache 路径显著降低 decode 权重带宽，如 47 → ~110 tok/s）、
 `--reasoning-effort off|low|high|xhigh`（默认 `low`，chat template 默认 `high`）、
 `--system`、`--temperature` / `--top-k` / `--top-p` / `--seed`、`--verbose`。仅支持单序列文本生成；
 序列长度上限 2051（QSA 稀疏索引器路径未实现，超过报错）。单卡 5070 Ti 实测：`--expert-cache
