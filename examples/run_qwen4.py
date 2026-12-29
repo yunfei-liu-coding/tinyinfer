@@ -17,7 +17,13 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from tinyinfer.models.qwen4 import Qwen4Config, Qwen4ForCausalLM, load_qwen4_checkpoint
+from tinyinfer.models.qwen4 import (
+    DFlash2Config,
+    Qwen4Config,
+    Qwen4ForCausalLM,
+    load_dflash2_checkpoint,
+    load_qwen4_checkpoint,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -38,6 +44,49 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--top-k", type=int, default=0)
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument(
+        "--hybrid-moe",
+        action="store_true",
+        help="keep hot experts on the GPU and compute the remaining experts on the CPU",
+    )
+    parser.add_argument(
+        "--gpu-experts",
+        type=int,
+        default=None,
+        help="GPU-resident expert slots per layer for hybrid MoE / expert cache (default: auto-fit)",
+    )
+    parser.add_argument(
+        "--expert-cache",
+        action="store_true",
+        help="GPU LRU expert cache: all experts live in pinned host RAM and stream into GPU slots on misses",
+    )
+    parser.add_argument(
+        "--preload-ple",
+        action="store_true",
+        help="read PLE n-gram tables into OS page cache at load time (slower load, avoids disk faults per token)",
+    )
+    parser.add_argument(
+        "--mtp-steps",
+        type=int,
+        default=0,
+        help="MTP speculative decoding draft tokens per verify step (greedy only; loads checkpoint mtp.* weights)",
+    )
+    parser.add_argument(
+        "--dflash2-path",
+        default=None,
+        help="path to a dedicated DFlash2 draft model (e.g. D:\\models\\Qwen4-35B-A3B-DFlash2); greedy only",
+    )
+    parser.add_argument(
+        "--dflash2-bf16",
+        action="store_true",
+        help="keep the DFlash2 draft in BF16 (default: quantize dense linears to W8A8 + int8 codebooks)",
+    )
+    parser.add_argument(
+        "--dflash2-drafts",
+        type=int,
+        default=None,
+        help="number of DFlash2 draft tokens to verify per round (default: 3)",
+    )
     parser.add_argument("--verbose", action="store_true", help="print shard loading progress")
     return parser.parse_args()
 
@@ -90,11 +139,68 @@ def main() -> None:
     torch.set_grad_enabled(False)
     config = Qwen4Config.from_pretrained(args.model_path)
     devices = [item.strip() for item in args.devices.split(",") if item.strip()]
+    if args.mtp_steps > 0 and len(devices) != 1:
+        raise SystemExit(
+            "--mtp-steps requires a single CUDA device, e.g. "
+            "--devices cuda:1 --expert-cache --mtp-steps 1"
+        )
+    if args.dflash2_path and args.mtp_steps > 0:
+        raise SystemExit("--dflash2-path and --mtp-steps cannot be used together")
+    if args.dflash2_path and len(devices) != 1:
+        raise SystemExit(
+            "--dflash2-path requires a single CUDA device, e.g. "
+            "--devices cuda:1 --expert-cache --dflash2-path D:\\models\\Qwen4-35B-A3B-DFlash2"
+        )
+    dflash2_config = None
+    if args.dflash2_path:
+        dflash2_config = DFlash2Config.from_pretrained(args.dflash2_path)
+    gpu_experts = None
+    if args.hybrid_moe or args.expert_cache or args.gpu_experts is not None:
+        gpu_experts = args.gpu_experts if args.gpu_experts is not None else "auto"
     started = time.time()
-    model = Qwen4ForCausalLM(config, dtype=torch.bfloat16, devices=devices, quantized=True)
-    load_qwen4_checkpoint(model, args.model_path, verbose=args.verbose)
+    model = Qwen4ForCausalLM(
+        config,
+        dtype=torch.bfloat16,
+        devices=devices,
+        quantized=True,
+        gpu_experts=gpu_experts,
+        expert_cache=args.expert_cache,
+        mtp=args.mtp_steps > 0,
+        dflash2_config=dflash2_config,
+        dflash2_quantized=bool(dflash2_config is not None and not args.dflash2_bf16),
+    )
+    load_qwen4_checkpoint(
+        model, args.model_path, verbose=args.verbose, preload_ple=args.preload_ple
+    )
+    if dflash2_config is not None:
+        load_dflash2_checkpoint(model.dflash2, args.dflash2_path, verbose=args.verbose)
+        if not args.dflash2_bf16:
+            model.dflash2.convert_to_w8a8()
     if args.verbose:
         print(f"model loaded in {time.time() - started:.1f}s", flush=True)
+        if model.expert_cache_moe:
+            slots = model.gpu_experts[0]
+            print(
+                f"expert cache: {slots}/{config.num_experts} GPU LRU slots on {devices[0]}, "
+                f"{config.num_experts - slots} experts streamed from pinned host memory",
+                flush=True,
+            )
+        elif model.hybrid_moe:
+            slots = model.gpu_experts[0]
+            print(
+                f"hybrid MoE: {slots}/{config.num_experts} hot experts on {devices[0]}, "
+                f"{config.num_experts - slots} experts computed on CPU",
+                flush=True,
+            )
+        if model.mtp is not None:
+            print(f"MTP draft head loaded: {args.mtp_steps} draft tokens per verify step", flush=True)
+        if model.dflash2 is not None:
+            dc = model.dflash2.config
+            print(
+                f"DFlash2 draft loaded: {dc.num_hidden_layers} layers, block={dc.block_size}, "
+                f"taps={dc.target_layer_ids}",
+                flush=True,
+            )
     tokenizer = load_tokenizer(args.model_path)
     prompt_ids = build_prompt_ids(tokenizer, args)
     eos_ids = load_eos_ids(args.model_path, config)
@@ -109,6 +215,9 @@ def main() -> None:
         top_p=args.top_p,
         seed=args.seed,
         state=state,
+        mtp_steps=args.mtp_steps,
+        dflash2=args.dflash2_path is not None,
+        dflash2_drafts=args.dflash2_drafts,
     )
     elapsed = max(1e-6, time.time() - started)
     print("=" * 60)
@@ -124,6 +233,8 @@ def main() -> None:
             peak = torch.cuda.max_memory_allocated(index) / 2**30
             if peak > 0:
                 print(f"cuda:{index} allocated={allocated:.2f} GiB peak={peak:.2f} GiB")
+    if args.verbose and model._spec_runner is not None:
+        print(f"spec stats: {model._spec_runner.stats}", flush=True)
 
 
 if __name__ == "__main__":

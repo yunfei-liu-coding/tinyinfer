@@ -6,7 +6,7 @@
 
 - **文本推理**：paged KV cache + GDN 状态池、continuous batching、CUDA Graph decode、OpenAI 兼容 `/v1/completions`、`/v1/chat/completions`（含 SSE 流式）
 - **W8A8 int8 量化**：权重 per-channel + 激活 per-token 动态量化，支持现场量化与直接加载预量化 checkpoint
-- **MoE + 线性注意力混合文本模型**：W4A8 int4 路由专家 + 全注意力 q/k/v W8A8、GatedDeltaNet 与全注意力 3:1 混合、多流残差（mHC）、宿主 mmap 哈希 n-gram 嵌入（PLE），按显存自动按层切分到多卡，直接加载预量化 checkpoint
+- **MoE + 线性注意力混合文本模型**：W4A8 int4 路由专家 + 全注意力 q/k/v W8A8、GatedDeltaNet 与全注意力 3:1 混合、多流残差（mHC）、宿主 mmap 哈希 n-gram 嵌入（PLE），按显存自动按层切分到多卡，直接加载预量化 checkpoint；支持 GPU 专家缓存（全部专家在 pinned host，GPU LRU 槽位池 + CUDA Graph 内流式补入，dense 线性层 W8A8，单张 5070 Ti 16GB ~100 tok/s）与 CPU+GPU 混合 MoE（热点专家常驻 GPU、冷专家在 CPU 计算并动态重平衡），单张 16GB 显卡可跑 Qwen4-35B-A3B
 - **VLA 策略服务**：权重转换、图像/状态/提示词预处理、流式 RNG、RUABench 协议（`/metadata`、`/infer`、`/reset`）
 - **语音转写**：增量 KV cache 贪心解码、语言自动检测、转写 / 翻译，OpenAI 兼容 `/v1/audio/transcriptions`（json / text / verbose_json）
 - **中文语音识别**：kaldi fbank / LFR / CMVN 前端 + 非自回归 CIF 解码（单次前向，无自回归循环），长音频按静音切分，OpenAI 兼容 `/v1/audio/transcriptions`
@@ -22,6 +22,10 @@
 | Qwen3.5-4B | bf16 | 82 tok/s（decode） |
 | Qwen3.5-4B | W8A8 int8 | 130 tok/s（现场量化） |
 | Qwen4-35B-A3B | W4A8 | 50–56 tok/s（decode，CUDA Graph，2 卡：3080 Ti + 5070 Ti） |
+| Qwen4-35B-A3B | W4A8 + GPU 专家缓存 | ~100 tok/s（decode，单张 5070 Ti 16GB，177/256 GPU LRU 槽位，94.6% 命中） |
+| Qwen4-35B-A3B | W4A8 + GPU 专家缓存 + MTP（1 draft） | ~95 tok/s（贪心投机 decode，单张 5070 Ti 16GB，165/256 槽位，平均 +6–8%） |
+| Qwen4-35B-A3B | W4A8 + GPU 专家缓存 + DFlash2（3 draft） | ~135–145 tok/s（贪心投机 decode，单张 5070 Ti 16GB，183/256 槽位 + host embed + 热专家种子；hit 95–98%；k=4 ~130–135 tok/s；warm verify 11.2–11.9 ms） |
+| Qwen4-35B-A3B | W4A8 + CPU+GPU 混合 MoE | ~30 tok/s（decode，单张 5070 Ti 16GB，149/256 热点专家常驻 GPU） |
 | pi0.5 VLA | bf16 | 8（125 ms/次） |
 | Whisper-large-v3 | bf16 | 22× 实时（3.8 s 音频 0.17 s） |
 | Whisper-large-v3 | W8A8 int8 | 12× 实时（3.8 s 音频 0.32 s） |
@@ -35,7 +39,7 @@
 | PaddleOCR-VL | W8A8 int8 | 0.35 s/张（现场量化） |
 | Qwen-Image-2.1-Turbo | W8A8 int8 | 1024×1024 15.0 s/张（8 步，峰值 8.1 GiB） |
 
-> FPS 口径：文本为 decode tokens/s，VLA 为每秒推理次数，Whisper / Paraformer 为音频秒/推理秒（实时倍率），TTS 为端到端合成的音频秒/推理秒（含前端、采样与声码器），OCR 为单张图片端到端识别耗时，图像生成为单张 1024×1024 端到端耗时（含文本编码、8 步去噪与 VAE 解码）；RTX 3080 Ti 12GB 实测（pi0.5 为 5070 Ti 16GB；Qwen4 为 3080 Ti 12GB + 5070 Ti 16GB 双卡按层切分）。Qwen-Image 只提供 W8A8 转换（bf16 权重约 30 GiB，12 / 16 GiB 显卡放不下）。
+> FPS 口径：文本为 decode tokens/s，VLA 为每秒推理次数，Whisper / Paraformer 为音频秒/推理秒（实时倍率），TTS 为端到端合成的音频秒/推理秒（含前端、采样与声码器），OCR 为单张图片端到端识别耗时，图像生成为单张 1024×1024 端到端耗时（含文本编码、8 步去噪与 VAE 解码）；RTX 3080 Ti 12GB 实测（pi0.5 为 5070 Ti 16GB；Qwen4 双卡为 3080 Ti 12GB + 5070 Ti 16GB 按层切分；Qwen4 单卡两条 MoE 路径均为 5070 Ti 16GB，宿主内存约 16.4 GB）。Qwen-Image 只提供 W8A8 转换（bf16 权重约 30 GiB，12 / 16 GiB 显卡放不下）。
 
 ## 环境与安装
 
@@ -74,12 +78,40 @@ msModelSlim W4A8 预量化 checkpoint（`Eco-Tech/Qwen4-35B-A3B-w4a8`，`model.l
 python examples/run_qwen4.py --prompt "用一句话介绍杭州。" --max-new-tokens 128
 python examples/run_qwen4.py --prompt "用一句话介绍杭州。" --reasoning-effort off --max-new-tokens 64
 python examples/run_qwen4.py --raw-prompt --prompt "The capital of France is" --max-new-tokens 16
+
+# 单卡 5070 Ti 16GB：GPU 专家缓存（推荐，~100 tok/s；全部专家在 pinned host，GPU LRU 槽位池）
+python examples/run_qwen4.py --devices cuda:1 --expert-cache --preload-ple \
+  --prompt "用三句话介绍一下杭州的历史文化和现代发展。" --reasoning-effort off --max-new-tokens 128
+
+# 单卡 5070 Ti 16GB：CPU+GPU 混合 MoE（每层约 149/256 热点专家常驻 GPU，其余在 CPU 计算，~30 tok/s）
+python examples/run_qwen4.py --devices cuda:1 --hybrid-moe \
+  --prompt "用三句话介绍一下杭州的历史文化和现代发展。" --reasoning-effort off --max-new-tokens 128
+
+# 单卡 5070 Ti 16GB：MTP 贪心投机解码（加载 checkpoint mtp.* 权重，每轮 1 个 draft，~95 tok/s）
+python examples/run_qwen4.py --devices cuda:1 --expert-cache --preload-ple --mtp-steps 1 \
+  --raw-prompt --prompt "The capital of France is" --max-new-tokens 64
+
+# 单卡 5070 Ti 16GB：DFlash2 独立 drafter 贪心投机解码（默认每轮 3 个 draft，~135–145 tok/s）
+python examples/run_qwen4.py --devices cuda:1 --expert-cache --preload-ple \
+  --dflash2-path "D:\work2026\seppia\work\modelscope\Qwen4-35B-A3B\DFlash2" \
+  --raw-prompt --prompt "The capital of France is" --max-new-tokens 64
 ```
 
 `--model-path`（默认 `D:\models\Qwen4-35B-A3B-w4a8`）、`--devices`（默认 `cuda:0,cuda:1`）、
-`--reasoning-effort off|low|high|xhigh`（默认 `low`，chat template 默认 `high`）、`--system`、
-`--temperature` / `--top-k` / `--top-p` / `--seed`、`--verbose`。仅支持单序列文本生成；序列长度上限
-2051（QSA 稀疏索引器路径未实现，超过报错）。
+`--expert-cache`（GPU LRU 专家缓存：全部专家在 pinned host，GPU 每层保留 LRU 槽位池，dense 线性层
+加载时转 W8A8，decode 在 CUDA Graph 内 remap + 流式补入）、`--preload-ple`（加载时把 PLE 表预读进
+OS page cache，显著降低 decode 缺页）、`--hybrid-moe`（单卡 CPU+GPU 混合 MoE，热点专家常驻 GPU、
+冷专家在 CPU 计算）、`--gpu-experts N`（每层 GPU 槽位数，`auto` 为按显存自动计算，hybrid 模式下 0 为
+全部在 CPU 计算）、`--mtp-steps N`（MTP 贪心投机解码，每轮提议 N 个 draft token；加载 checkpoint
+`mtp.*` 权重，需单设备，`temperature > 0` 自动回退普通采样；当前 checkpoint 无 DFlash2 draft 权重）、
+`--dflash2-path DIR`（加载独立 DFlash2 draft 模型做贪心投机解码，与 `--mtp-steps` 互斥，需单设备；
+`--dflash2-bf16` 保留 bf16，`--dflash2-drafts N` 每轮 draft 数默认 3）、
+`--reasoning-effort off|low|high|xhigh`（默认 `low`，chat template 默认 `high`）、
+`--system`、`--temperature` / `--top-k` / `--top-p` / `--seed`、`--verbose`。仅支持单序列文本生成；
+序列长度上限 2051（QSA 稀疏索引器路径未实现，超过报错）。单卡 5070 Ti 实测：`--expert-cache
+--preload-ple` 稳态 decode 约 10.0 ms/tok（~100 tok/s），177/256 槽位命中率 94.6%，预热后 prefill
+约 82 ms，显存 allocated 14.05 GiB / 峰值 14.90 GiB；启用 `--mtp-steps 1` 时 MTP 权重约 0.48 GiB、
+槽位 165/256，端到端约 95 tok/s。
 
 ### pi0.5 策略服务
 
