@@ -216,4 +216,4 @@ python examples/run_qwen4.py --devices cuda:0,cuda:1 --dense-quantized --preload
   - `--hybrid-moe`：热点专家常驻 GPU、冷专家 CPU 计算并动态重平衡，decode ~30 tok/s，与全 CPU 路径
     逐位一致。
 
-细节见 [docs/plan.md](../plan.md) 第 20 节。
+细节见 [docs/plan.md](../plan.md) 第 20 节；单卡 tinyinfer 与 seppia 的 profile 对比分析见 [profile-vs-seppia.md](profile-vs-seppia.md)。
