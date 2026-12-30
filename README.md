@@ -6,7 +6,7 @@
 
 - **文本推理**：paged KV cache + GDN 状态池、continuous batching、CUDA Graph decode、OpenAI 兼容 `/v1/completions`、`/v1/chat/completions`（含 SSE 流式）
 - **W8A8 int8 量化**：权重 per-channel + 激活 per-token 动态量化，支持现场量化与直接加载预量化 checkpoint
-- **MoE + 线性注意力混合文本模型**：W4A8 int4 路由专家 + 全注意力 q/k/v W8A8、GatedDeltaNet 与全注意力 3:1 混合、多流残差（mHC）、宿主 mmap 哈希 n-gram 嵌入（PLE），按显存自动按层切分到多卡，直接加载预量化 checkpoint；支持 GPU 专家缓存（全部专家在 pinned host，GPU LRU 槽位池 + CUDA Graph 内流式补入，dense 线性层 W8A8，单张 5070 Ti 16GB ~100 tok/s）与 CPU+GPU 混合 MoE（热点专家常驻 GPU、冷专家在 CPU 计算并动态重平衡），单张 16GB 显卡可跑 Qwen4-35B-A3B
+- **MoE + 线性注意力混合文本模型**：W4A8 int4 路由专家 + 全注意力 q/k/v W8A8、GatedDeltaNet 与全注意力 3:1 混合、多流残差（mHC）、宿主 mmap 哈希 n-gram 嵌入（PLE），按显存自动按层切分到多卡，直接加载预量化 checkpoint；支持 GPU 专家缓存（全部专家在 pinned host，GPU LRU 槽位池 + CUDA Graph 内流式补入，dense 线性层 W8A8，单张 5070 Ti 16GB ~125 tok/s）与 CPU+GPU 混合 MoE（热点专家常驻 GPU、冷专家在 CPU 计算并动态重平衡），单张 16GB 显卡可跑 Qwen4-35B-A3B
 - **VLA 策略服务**：权重转换、图像/状态/提示词预处理、流式 RNG、RUABench 协议（`/metadata`、`/infer`、`/reset`）
 - **语音转写**：增量 KV cache 贪心解码、语言自动检测、转写 / 翻译，OpenAI 兼容 `/v1/audio/transcriptions`（json / text / verbose_json）
 - **中文语音识别**：kaldi fbank / LFR / CMVN 前端 + 非自回归 CIF 解码（单次前向，无自回归循环），长音频按静音切分，OpenAI 兼容 `/v1/audio/transcriptions`
@@ -21,13 +21,13 @@
 |---|---|---|
 | Qwen3.5-4B | bf16 | 82 tok/s（decode） |
 | Qwen3.5-4B | W8A8 int8 | 130 tok/s（现场量化） |
-| Qwen4-35B-A3B | W4A8 | 50–56 tok/s（decode，CUDA Graph，2 卡：3080 Ti + 5070 Ti；`--dense-quantized` ~110 tok/s 中位数） |
-| Qwen4-35B-A3B | W4A8 + dense W8A8 + DFlash2（3 draft） | ~157–227 tok/s（贪心投机 decode，2 卡按层切分，15.2–15.4 ms/round，2.38–3.50 tok/round） |
-| Qwen4-35B-A3B | W4A8 + GPU 专家缓存 | ~100 tok/s（decode，单张 5070 Ti 16GB，177/256 GPU LRU 槽位，94.6% 命中） |
-| Qwen4-35B-A3B | W4A8 + GPU 专家缓存 + MTP（1 draft） | ~95 tok/s（贪心投机 decode，单张 5070 Ti 16GB，165/256 槽位，平均 +6–8%） |
-| Qwen4-35B-A3B | W4A8 + GPU 专家缓存 + DFlash2（3 draft） | ~135–145 tok/s（贪心投机 decode，单张 5070 Ti 16GB，183/256 槽位 + host embed + 热专家种子；hit 95–98%；k=4 ~130–135 tok/s；warm verify 11.2–11.9 ms） |
-| Qwen4-35B-A3B | W4A8 + CPU+GPU 混合 MoE | ~30 tok/s（decode，单张 5070 Ti 16GB，149/256 热点专家常驻 GPU） |
-| pi0.5 VLA | bf16 | 8（125 ms/次） |
+| Qwen4-35B-A3B | W4A8 | 50–56 tok/s（decode，CUDA Graph，2 卡：3080 Ti + 5070 Ti；`--dense-quantized` ~136 tok/s 中位数，7.1 ms/tok） |
+| Qwen4-35B-A3B | W4A8 + dense W8A8 + DFlash2（3 draft） | ~165–234 tok/s（贪心投机 decode，2 卡按层切分，13.0–13.2 ms/round，2.17–3.04 tok/round） |
+| Qwen4-35B-A3B | W4A8 + GPU 专家缓存 | ~125 tok/s（decode 中位数 7.9 ms/tok，单张 5070 Ti 16GB，177/256 GPU LRU 槽位，94–97% 命中） |
+| Qwen4-35B-A3B | W4A8 + GPU 专家缓存 + MTP（1 draft） | ~140–155 tok/s（贪心投机 decode，单张 5070 Ti 16GB，165/256 槽位，相对普通 decode 约 +25–30%） |
+| Qwen4-35B-A3B | W4A8 + GPU 专家缓存 + DFlash2（3 draft） | ~150–165 tok/s（贪心投机 decode，单张 5070 Ti 16GB，183/256 槽位 + host embed + 热专家种子；hit 95–98%；k=3 154 / k=4 148 tok/s；warm verify 10.5–12.4 ms） |
+| Qwen4-35B-A3B | W4A8 + CPU+GPU 混合 MoE | ~35 tok/s（decode，单张 5070 Ti 16GB，149/256 热点专家常驻 GPU，中位数 27.5 ms/tok） |
+| pi0.5 VLA | bf16 | 8.5（约 113–119 ms/次，中位数 113.4 ms） |
 | Whisper-large-v3 | bf16 | 22× 实时（3.8 s 音频 0.17 s） |
 | Whisper-large-v3 | W8A8 int8 | 12× 实时（3.8 s 音频 0.32 s） |
 | Paraformer-large | bf16 | 97× 实时（5.55 s 音频 57 ms） |
@@ -80,24 +80,24 @@ python examples/run_qwen4.py --prompt "用一句话介绍杭州。" --max-new-to
 python examples/run_qwen4.py --prompt "用一句话介绍杭州。" --reasoning-effort off --max-new-tokens 64
 python examples/run_qwen4.py --raw-prompt --prompt "The capital of France is" --max-new-tokens 16
 
-# 单卡 5070 Ti 16GB：GPU 专家缓存（推荐，~100 tok/s；全部专家在 pinned host，GPU LRU 槽位池）
+# 单卡 5070 Ti 16GB：GPU 专家缓存（推荐，~125 tok/s；全部专家在 pinned host，GPU LRU 槽位池）
 python examples/run_qwen4.py --devices cuda:1 --expert-cache --preload-ple \
   --prompt "用三句话介绍一下杭州的历史文化和现代发展。" --reasoning-effort off --max-new-tokens 128
 
-# 单卡 5070 Ti 16GB：CPU+GPU 混合 MoE（每层约 149/256 热点专家常驻 GPU，其余在 CPU 计算，~30 tok/s）
+# 单卡 5070 Ti 16GB：CPU+GPU 混合 MoE（每层约 149/256 热点专家常驻 GPU，其余在 CPU 计算，~35 tok/s）
 python examples/run_qwen4.py --devices cuda:1 --hybrid-moe \
   --prompt "用三句话介绍一下杭州的历史文化和现代发展。" --reasoning-effort off --max-new-tokens 128
 
-# 单卡 5070 Ti 16GB：MTP 贪心投机解码（加载 checkpoint mtp.* 权重，每轮 1 个 draft，~95 tok/s）
+# 单卡 5070 Ti 16GB：MTP 贪心投机解码（加载 checkpoint mtp.* 权重，每轮 1 个 draft，~140–155 tok/s）
 python examples/run_qwen4.py --devices cuda:1 --expert-cache --preload-ple --mtp-steps 1 \
   --raw-prompt --prompt "The capital of France is" --max-new-tokens 64
 
-# 单卡 5070 Ti 16GB：DFlash2 独立 drafter 贪心投机解码（默认每轮 3 个 draft，~135–145 tok/s）
+# 单卡 5070 Ti 16GB：DFlash2 独立 drafter 贪心投机解码（默认每轮 3 个 draft，~150–165 tok/s）
 python examples/run_qwen4.py --devices cuda:1 --expert-cache --preload-ple \
   --dflash2-path "D:\work2026\seppia\work\modelscope\Qwen4-35B-A3B\DFlash2" \
   --raw-prompt --prompt "The capital of France is" --max-new-tokens 64
 
-# 双卡按层切分（3080 Ti + 5070 Ti）：dense W8A8 + DFlash2（~157–227 tok/s）
+# 双卡按层切分（3080 Ti + 5070 Ti）：dense W8A8 + DFlash2（~165–234 tok/s）
 python examples/run_qwen4.py --devices cuda:0,cuda:1 --dense-quantized --preload-ple \
   --dflash2-path "D:\work2026\seppia\work\modelscope\Qwen4-35B-A3B\DFlash2" \
   --prompt "用三句话介绍一下杭州的历史文化和现代发展。" --reasoning-effort off --max-new-tokens 128
@@ -113,13 +113,13 @@ OS page cache，显著降低 decode 缺页）、`--hybrid-moe`（单卡 CPU+GPU 
 `--dflash2-path DIR`（加载独立 DFlash2 draft 模型做贪心投机解码，与 `--mtp-steps` 互斥；支持单卡
 expert-cache 或双卡层切分（verify/rollback 按设备分段捕获、跨卡 hidden 经事件+staging 传递）；
 `--dflash2-bf16` 保留 bf16，`--dflash2-drafts N` 每轮 draft 数默认 3）、`--dense-quantized`（加载时把
-dense 线性层转 W8A8 int8，双卡非 expert-cache 路径显著降低 decode 权重带宽，如 47 → ~110 tok/s）、
+dense 线性层转 W8A8 int8，双卡非 expert-cache 路径显著降低 decode 权重带宽，如 47 → ~136 tok/s）、
 `--reasoning-effort off|low|high|xhigh`（默认 `low`，chat template 默认 `high`）、
 `--system`、`--temperature` / `--top-k` / `--top-p` / `--seed`、`--verbose`。仅支持单序列文本生成；
 序列长度上限 2051（QSA 稀疏索引器路径未实现，超过报错）。单卡 5070 Ti 实测：`--expert-cache
---preload-ple` 稳态 decode 约 10.0 ms/tok（~100 tok/s），177/256 槽位命中率 94.6%，预热后 prefill
-约 82 ms，显存 allocated 14.05 GiB / 峰值 14.90 GiB；启用 `--mtp-steps 1` 时 MTP 权重约 0.48 GiB、
-槽位 165/256，端到端约 95 tok/s。
+--preload-ple` 稳态 decode 中位数 7.9 ms/tok（均值 7.89 ms，~125 tok/s），177/256 槽位命中率
+94–97%，graph 捕获约 37 ms，显存 allocated 13.74 GiB / max reserved 14.40 GiB；启用 `--mtp-steps 1`
+时 MTP 权重约 0.48 GiB、槽位 165/256，端到端约 140–155 tok/s（同口径普通 decode 约 115 tok/s）。
 
 ### pi0.5 策略服务
 

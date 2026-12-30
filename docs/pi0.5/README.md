@@ -33,7 +33,9 @@ python examples/run_pi05_server.py --model-path D:/work2027/models/pi05-rbench-p
 
 ## 实测
 
-5070 Ti 16GB：单次推理（10 步）约 125 ms，权重加载约 3.4 s；与 openpi JAX 参考在同一观测 + 固定噪声下
-actions 最大绝对误差 0.0032。
+5070 Ti 16GB：单次推理（10 步）中位数 113.4 ms、均值 117–119 ms（约 8.4–8.5 FPS，`infer` 端到端
+wall 与模型推理时间基本一致），权重加载约 2.4 s（OS 页缓存热；冷盘约 7.7 s），显存 allocated
+6.28 GiB / reserved 6.41 GiB；与 openpi JAX 参考在同一观测 + 固定噪声下 actions 最大绝对误差
+0.0019。
 
 细节见 [docs/plan.md](../plan.md) 第 12 节。
