@@ -777,7 +777,9 @@ class Qwen4GDN(nn.Module):
             normed = tinyops.rmsnorm(out.contiguous(), self.norm_weight, self.eps)
             gated = tinyops.sigmoid_gate_mul(normed, z_flat.contiguous())
         else:
-            gated = tinyops.rmsnorm_silu_mul(out.contiguous(), z_flat.contiguous(), self.norm_weight, self.eps)
+            gated = tinyops.rmsnorm_silu_mul(
+                out.contiguous(), z_flat.contiguous(), self.norm_weight, self.eps
+            )
         return self.out_proj(gated.reshape(num_tokens, self.value_dim))
 
 
@@ -824,9 +826,22 @@ class Qwen4Attention(nn.Module):
         multi_seq_lens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens = x.shape[0]
-        q_gate = self.q_proj(x)
-        k_in = self.k_proj(x)
-        v = self.v_proj(x).view(num_tokens, self.num_kv_heads, self.head_dim)
+        if (
+            self.q_proj.weight_q is not None
+            and self.k_proj.weight_q is not None
+            and self.v_proj.weight_q is not None
+        ):
+            # q/k/v share the same input: quantize once instead of three times.
+            x_q, x_scale = tinyops.quantize_per_token(x.contiguous())
+            q_gate = self.q_proj.forward_quant(x_q, x_scale, x.dtype)
+            k_in = self.k_proj.forward_quant(x_q, x_scale, x.dtype)
+            v = self.v_proj.forward_quant(x_q, x_scale, x.dtype).view(
+                num_tokens, self.num_kv_heads, self.head_dim
+            )
+        else:
+            q_gate = self.q_proj(x)
+            k_in = self.k_proj(x)
+            v = self.v_proj(x).view(num_tokens, self.num_kv_heads, self.head_dim)
         # Fused per-head GemmaRMSNorm + partial NeoX RoPE + gate split.
         q, k, gate = tinyops.fused_qk_gemma_rmsnorm_rope_gate(
             q_gate,
@@ -873,7 +888,8 @@ class Qwen4Attention(nn.Module):
             attn = tinyops.attention_prefill(
                 q, k, v, is_causal=True, sm_scale=self.scale, cu_seqlens_q=cu_seqlens
             ).reshape(num_tokens, self.num_heads * self.head_dim)
-        attn = tinyops.sigmoid_gate_mul(attn, gate.reshape(num_tokens, self.num_heads * self.head_dim))
+        gate_flat = gate.reshape(num_tokens, self.num_heads * self.head_dim)
+        attn = tinyops.sigmoid_gate_mul(attn, gate_flat)
         return self.o_proj(attn)
 
 
@@ -1184,10 +1200,7 @@ class Qwen4Experts(nn.Module):
             num_rows=num_rows,
             out_dtype=x.dtype,
         )
-        inter = self.intermediate
-        gate = gate_up[:, :inter].contiguous()
-        up = gate_up[:, inter:].contiguous()
-        act_q, act_scale = tinyops.silu_and_mul_quant(gate, up)
+        act_q, act_scale = tinyops.silu_and_mul_quant_split(gate_up, self.intermediate)
         down = tinyops.grouped_gemm_w4a8(
             act_q,
             act_scale,
@@ -1341,6 +1354,39 @@ class Qwen4Experts(nn.Module):
         self.slot_of_id.copy_(slot_gpu)
         return True
 
+    def forward_with_shared(
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared: torch.Tensor,
+        gate_w: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Fused MoE epilogue when the assignment layout is trivial; None otherwise."""
+        if not self.awq or self.hybrid:
+            return None
+        num_tokens = x.shape[0]
+        if num_tokens < 1 or num_tokens > 8 or topk_ids.shape[1] != self.top_k:
+            return None
+        if self.cache and num_tokens * self.top_k > self.num_slots:
+            return None
+        if self.cache:
+            mapped = self._cache_map(topk_ids.contiguous())
+        else:
+            mapped = topk_ids.contiguous()
+        down, _, top_k, tokens, block_m = self._awq_gpu_down(x, mapped, block_m=16)
+        if block_m != 1:
+            return None
+        return tinyops.moe_finalize_shared(
+            down,
+            topk_weights.contiguous(),
+            shared.contiguous(),
+            x.contiguous(),
+            gate_w.contiguous(),
+            top_k,
+            tokens,
+        )
+
     def forward(
         self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor
     ) -> torch.Tensor:
@@ -1433,12 +1479,21 @@ class Qwen4MoE(nn.Module):
         x = x.contiguous()
         gate_up = self.shared_gate_up(x)
         inter = self.shared_inter
-        gate = gate_up[:, :inter].contiguous()
-        up = gate_up[:, inter:].contiguous()
-        shared = self.shared_down(tinyops.silu_and_mul(gate, up))
-        shared = tinyops.shared_expert_gate(x, self.shared_expert_gate_weight, shared.contiguous())
+        if self.shared_down.weight_q is not None:
+            shared_q, shared_scale = tinyops.silu_and_mul_quant_split(gate_up, inter)
+            shared = self.shared_down.forward_quant(shared_q, shared_scale, x.dtype)
+        else:
+            gate = gate_up[:, :inter].contiguous()
+            up = gate_up[:, inter:].contiguous()
+            shared = self.shared_down(tinyops.silu_and_mul(gate, up))
         logits = tinyops.router_gemv(x, self.router_weight)
         weights, ids = tinyops.topk_softmax(logits, self.top_k, normalize=self.norm_topk_prob)
+        fused = self.experts.forward_with_shared(
+            x, weights, ids, shared, self.shared_expert_gate_weight
+        )
+        if fused is not None:
+            return fused
+        shared = tinyops.shared_expert_gate(x, self.shared_expert_gate_weight, shared.contiguous())
         routed = self.experts(x, weights, ids)
         return routed + shared
 
@@ -1821,6 +1876,18 @@ class _FullAttnState:
         # The single-sequence block table is the identity, so logical position
         # ``p`` maps to block ``p // block_size`` and slot ``p % block_size``.
         # The cache layout is ``(num_blocks, num_kv_heads, block_size, head_dim)``.
+        if k.is_cuda and positions.device == k.device and self.seq_lens.dtype == torch.int32:
+            tinyops.kv_cache_write_pos(
+                k.contiguous(),
+                v.contiguous(),
+                self.k_cache,
+                self.v_cache,
+                positions.contiguous(),
+                self.block_size,
+                self.seq_lens if seq_len is not None else None,
+                int(seq_len) if seq_len is not None else -1,
+            )
+            return
         num_tokens, num_kv_heads, head_dim = k.shape
         positions = positions.to(torch.int64)
         block = positions // self.block_size
@@ -1897,8 +1964,8 @@ class _VerifyRecorder:
 
     The buffers are written by CUDA-graph captured copies and consumed by the
     eager rollback path when only a prefix of the verified draft tokens is
-    accepted. Copies are deferred and batched per field with ``_foreach_copy_``
-    (one graph node per field instead of one per tensor) at each graph segment
+    accepted. Copies are deferred and batched with ``tinyops.batch_copy`` (one
+    graph node per device group instead of one per tensor) at each graph segment
     boundary via :meth:`flush`.
     """
 
@@ -1972,12 +2039,14 @@ class _VerifyRecorder:
             for index, layer_id in enumerate(self._gdn_pending_layers):
                 groups.setdefault(self.gdn[layer_id]["mixed"].device, []).append(index)
             for indices in groups.values():
-                layers = [self._gdn_pending_layers[i] for i in indices]
-                for name in self._GDN_FIELDS:
-                    torch._foreach_copy_(
-                        [self.gdn[layer_id][name] for layer_id in layers],
-                        [self._gdn_pending[name][i] for i in indices],
-                    )
+                dst_list = []
+                src_list = []
+                for i in indices:
+                    layer_id = self._gdn_pending_layers[i]
+                    for name in self._GDN_FIELDS:
+                        dst_list.append(self.gdn[layer_id][name])
+                        src_list.append(self._gdn_pending[name][i])
+                tinyops.batch_copy(dst_list, src_list)
             for name in self._GDN_FIELDS:
                 self._gdn_pending[name].clear()
             self._gdn_pending_layers.clear()
@@ -1986,7 +2055,7 @@ class _VerifyRecorder:
             for index, layer_id in enumerate(self._ple_pending_layers):
                 groups.setdefault(self.ple[layer_id].device, []).append(index)
             for indices in groups.values():
-                torch._foreach_copy_(
+                tinyops.batch_copy(
                     [self.ple[self._ple_pending_layers[i]] for i in indices],
                     [self._ple_pending[i] for i in indices],
                 )
@@ -3039,8 +3108,8 @@ class _Qwen4SpecRunner:
                 conv_src.append(entry.conv_state)
                 rec_src.append(entry.recurrent)
             if conv_dst:
-                torch._foreach_copy_(conv_dst, conv_src)
-                torch._foreach_copy_(rec_dst, rec_src)
+                tinyops.batch_copy(conv_dst, conv_src)
+                tinyops.batch_copy(rec_dst, rec_src)
         if self.snap_ple:
             ple_dst: list[torch.Tensor] = []
             ple_src: list[torch.Tensor] = []
@@ -3052,7 +3121,7 @@ class _Qwen4SpecRunner:
                 ple_dst.append(conv_snap)
                 ple_src.append(entry.conv_state)
             if ple_dst:
-                torch._foreach_copy_(ple_dst, ple_src)
+                tinyops.batch_copy(ple_dst, ple_src)
 
     def _snapshot_history(self) -> None:
         for layer_id in self.snap_ple:
@@ -3083,11 +3152,11 @@ class _Qwen4SpecRunner:
             assert gdn is not None and entry is not None
             gdn_entries.append((layer_id, gdn, entry))
         if gdn_entries:
-            torch._foreach_copy_(
+            tinyops.batch_copy(
                 [entry.conv_state for _, _, entry in gdn_entries],
                 [snap_gdn[layer_id][0] for layer_id, _, _ in gdn_entries],
             )
-            torch._foreach_copy_(
+            tinyops.batch_copy(
                 [entry.recurrent for _, _, entry in gdn_entries],
                 [snap_gdn[layer_id][1] for layer_id, _, _ in gdn_entries],
             )
@@ -3509,7 +3578,7 @@ class Qwen4ForCausalLM(nn.Module):
         dtype: torch.dtype = torch.bfloat16,
         devices: list[torch.device | str] | None = None,
         quantized: bool = False,
-        gpu_experts: int | str | None = None,
+        gpu_experts: int | str | list[int] | tuple[int, ...] | None = None,
         expert_cache: bool = False,
         dense_quantized: bool | None = None,
         mtp: bool = False,
@@ -3590,6 +3659,18 @@ class Qwen4ForCausalLM(nn.Module):
                 extra_fixed=extra_fixed,
                 embed_on_host=offload_embed,
             )
+        elif isinstance(gpu_experts, (list, tuple)):
+            if len(gpu_experts) != config.num_hidden_layers:
+                raise ValueError(
+                    f"gpu_experts list length {len(gpu_experts)} != num_hidden_layers "
+                    f"{config.num_hidden_layers}"
+                )
+            gpu_slots_per_layer = []
+            for slots in gpu_experts:
+                slots = int(slots)
+                if slots < 0:
+                    raise ValueError(f"gpu_experts must be >= 0, got {slots}")
+                gpu_slots_per_layer.append(None if slots >= config.num_experts else slots)
         else:
             slots = int(gpu_experts)
             if slots < 0:

@@ -628,9 +628,18 @@ class DFlash2Model(nn.Module):
         cu_k: torch.Tensor,
     ) -> torch.Tensor:
         block = q.shape[0]
-        positions = prefix_t + state.q_index[:block]
-        state.k_cache[layer_id].index_copy_(0, positions, k_blk)
-        state.v_cache[layer_id].index_copy_(0, positions, v_blk)
+        if state.k_cache[layer_id].is_cuda and prefix_t.dtype in (torch.int32, torch.int64):
+            tinyops.dflash2_block_write_kv(
+                state.k_cache[layer_id],
+                state.v_cache[layer_id],
+                k_blk.contiguous(),
+                v_blk.contiguous(),
+                prefix_t.reshape(1).contiguous(),
+            )
+        else:
+            positions = prefix_t + state.q_index[:block]
+            state.k_cache[layer_id].index_copy_(0, positions, k_blk)
+            state.v_cache[layer_id].index_copy_(0, positions, v_blk)
         out = tinyops.attention_prefill(
             q.contiguous(),
             state.k_cache[layer_id],
@@ -650,20 +659,21 @@ class DFlash2Model(nn.Module):
         residual: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         config = self.config
-        side = config.conv_kernel_size * config.conv_num_groups
-        conv_out = _grouped_conv(
-            x,
-            delta[:, side:],
-            base,
-            config.block_size,
-            config.conv_num_groups,
+        taps = config.conv_kernel_size
+        ng = config.conv_num_groups
+        side = taps * ng
+        return tinyops.dflash2_conv_add_norm(
+            x.contiguous(),
+            delta.contiguous(),
+            base.contiguous(),
+            residual.contiguous(),
+            norm_weight.contiguous(),
+            ng,
             config.conv_group_size,
-            config.conv_kernel_size,
-            out_fp32=True,
+            taps,
+            self.eps,
+            side,
         )
-        updated = (residual.to(torch.float32) + conv_out).to(self.dtype)
-        h = _rmsnorm(updated, norm_weight, self.eps)
-        return h, updated
 
     @torch.no_grad()
     def forward_block(
@@ -712,14 +722,14 @@ class DFlash2Model(nn.Module):
             attn = layer.self_attn
             if taps > 0:
                 attn_delta = layer.attention_conv.kernel_projection(h)
-                h_in = _grouped_conv(
-                    h,
-                    attn_delta[:, : taps * ng],
-                    layer.attention_conv.base_kernel[0],
-                    block,
+                h_in = tinyops.dflash2_grouped_conv(
+                    h.contiguous(),
+                    attn_delta.contiguous(),
+                    layer.attention_conv.base_kernel[0].contiguous(),
                     ng,
                     gs,
                     taps,
+                    0,
                 )
             else:
                 attn_delta = None
@@ -761,14 +771,14 @@ class DFlash2Model(nn.Module):
                 h = _rmsnorm(updated, layer.post_attention_layernorm.weight, self.eps)
             if taps > 0:
                 mlp_delta = layer.mlp_conv.kernel_projection(h)
-                h_in = _grouped_conv(
-                    h,
-                    mlp_delta[:, : taps * ng],
-                    layer.mlp_conv.base_kernel[0],
-                    block,
+                h_in = tinyops.dflash2_grouped_conv(
+                    h.contiguous(),
+                    mlp_delta.contiguous(),
+                    layer.mlp_conv.base_kernel[0].contiguous(),
                     ng,
                     gs,
                     taps,
+                    0,
                 )
             else:
                 mlp_delta = None
@@ -783,7 +793,13 @@ class DFlash2Model(nn.Module):
             else:
                 gate = layer.mlp.gate_proj(h_in)
                 up = layer.mlp.up_proj(h_in)
-            mlp_out = layer.mlp.down_proj(tinyops.silu_and_mul(gate.contiguous(), up.contiguous()))
+            if layer.mlp.down_proj.weight_q is not None:
+                act_q, act_scale = tinyops.silu_and_mul_quant(gate.contiguous(), up.contiguous())
+                mlp_out = layer.mlp.down_proj.forward_quantized(act_q, act_scale, gate.dtype)
+            else:
+                mlp_out = layer.mlp.down_proj(
+                    tinyops.silu_and_mul(gate.contiguous(), up.contiguous())
+                )
             if taps > 0:
                 next_norm = (
                     self.layers[layer_id + 1].input_layernorm.weight
@@ -825,6 +841,17 @@ class DFlash2Model(nn.Module):
         h_sel = selector.hidden_projection(pred_hidden).to(torch.float32)
         # Slot 0: predecessor is the verified anchor token.
         anchor_t = block_ids[:1]
+        if selector.predecessor_q is not None:
+            return tinyops.dflash2_selector_walk(
+                unary.to(torch.float32).contiguous(),
+                cand_ids.to(torch.int64).contiguous(),
+                h_sel.contiguous(),
+                selector.predecessor_q,
+                selector.predecessor_scale,
+                selector.successor_q,
+                selector.successor_scale,
+                anchor_t.to(torch.int64).contiguous(),
+            )
         pred0 = selector.predecessor_rows(anchor_t).squeeze(0) * h_sel[0]
         succ0 = selector.successor_rows(cand_ids[0])
         scores0 = unary[0] + (succ0 * pred0.unsqueeze(0)).sum(dim=-1)
