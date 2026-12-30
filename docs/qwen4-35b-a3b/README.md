@@ -46,9 +46,8 @@ block layout 跳过 `moe_align_block_size`，rotary 缓存预建静态查表（�
 合成权重基准（真实配置、双卡、stub PLE）：优化前 decode 53.2 ms/tok（18.8 tok/s），优化后 CUDA Graph
 约 16.7 ms/tok（59–60 tok/s），与 eager 逐 token 一致。
 
-真实 checkpoint 实测（14 shard，加载约 17.4 s；3080 Ti 12GB + 5070 Ti 16GB，16 / 24 层切分）：CUDA Graph
-贪心 decode 50–56 tok/s（含 graph 捕获的 128 token 端到端约 48–51 tok/s）；显存 allocated 8.33 / 11.97 GiB、
-峰值 9.24 / 12.86 GiB；PLE 表常驻宿主机 mmap。`--reasoning-effort off` 示例输出：
+真实 checkpoint 实测（14 shard，加载约 17.4 s；3080 Ti 12GB + 5070 Ti 16GB，16 / 24 层切分）：PLE 表
+常驻宿主机 mmap。`--reasoning-effort off` 示例输出：
 "杭州是一座将千年江南韵味与现代都市活力交融的城市，以西湖的诗意山水、深厚的南宋文脉和蓬勃的数字经济而闻名于世。"
 
 加 `--dense-quantized`（dense 线性层加载时转 W8A8 int8）后，双卡普通贪心 decode 稳态中位数

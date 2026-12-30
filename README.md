@@ -21,12 +21,11 @@
 |---|---|---|
 | Qwen3.5-4B | bf16 | 82 tok/s（decode） |
 | Qwen3.5-4B | W8A8 int8 | 130 tok/s（现场量化） |
-| Qwen4-35B-A3B | W4A8 | 50–56 tok/s（decode，CUDA Graph，2 卡：3080 Ti + 5070 Ti；`--dense-quantized` ~136 tok/s 中位数，7.1 ms/tok） |
+| Qwen4-35B-A3B | W4A8 + dense W8A8 | ~136 tok/s（decode，CUDA Graph，2 卡按层切分：3080 Ti + 5070 Ti，中位数 7.1 ms/tok） |
 | Qwen4-35B-A3B | W4A8 + dense W8A8 + DFlash2（3 draft） | ~165–234 tok/s（贪心投机 decode，2 卡按层切分，13.0–13.2 ms/round，2.17–3.04 tok/round） |
 | Qwen4-35B-A3B | W4A8 + GPU 专家缓存 | ~125 tok/s（decode 中位数 7.9 ms/tok，单张 5070 Ti 16GB，177/256 GPU LRU 槽位，94–97% 命中） |
 | Qwen4-35B-A3B | W4A8 + GPU 专家缓存 + MTP（1 draft） | ~140–155 tok/s（贪心投机 decode，单张 5070 Ti 16GB，165/256 槽位，相对普通 decode 约 +25–30%） |
 | Qwen4-35B-A3B | W4A8 + GPU 专家缓存 + DFlash2（3 draft） | ~150–165 tok/s（贪心投机 decode，单张 5070 Ti 16GB，183/256 槽位 + host embed + 热专家种子；hit 95–98%；k=3 154 / k=4 148 tok/s；warm verify 10.5–12.4 ms） |
-| Qwen4-35B-A3B | W4A8 + CPU+GPU 混合 MoE | ~35 tok/s（decode，单张 5070 Ti 16GB，149/256 热点专家常驻 GPU，中位数 27.5 ms/tok） |
 | pi0.5 VLA | bf16 | 8.5（约 113–119 ms/次，中位数 113.4 ms） |
 | Whisper-large-v3 | bf16 | 22× 实时（3.8 s 音频 0.17 s） |
 | Whisper-large-v3 | W8A8 int8 | 12× 实时（3.8 s 音频 0.32 s） |
@@ -352,7 +351,7 @@ pytest tests -q
 - CosyVoice2 与官方实现 / ONNX 对照：SpeechTokenizerV2 token 919/919 完全一致、CAM++ 说话人向量余弦 0.999999、flow encoder 最大误差 1.4e-6、decoder 与官方 ONNX 最大误差 4.5e-5（CPU fp32）、CFM 与官方求解循环逐位一致、HiFT 波形最大误差 2.4e-3（余弦 0.999999）、Qwen2.5-0.5B 隐藏态与 transformers 最大误差 1.3e-5 且同 seed 生成 320 token 完全一致；端到端中文输出经 Paraformer 识别为 "你好欢迎使用语音合成系统今天的天气非常好"，详见 [docs/plan.md](docs/plan.md) 18 节；
 - PaddleOCR-VL 与 HF 参考实现 last-position logits 余弦 0.9997、贪心 20/20 token 一致，W8A8 输出文本与 bf16 一致，详见 [docs/plan.md](docs/plan.md) 16 节；
 - Qwen-Image-2.1-Turbo（W8A8）与官方 diffusers 管线（bf16）对照：256×256 同 seed 8 步采样初始 latents 完全一致，逐步速度场余弦 0.9992 → 0.9963，最终图像像素余弦 0.998（平均绝对差 4.4/255）；DiT 2 层 fp32 切片逐元素误差 < 2e-4、32 层 bf16 余弦 0.99945，文本塔 bf16 与 diffusers 嵌入余弦 0.9994（W8A8 0.925），VAE 解码 fp32 最大误差 4.1e-6，详见 [docs/plan.md](docs/plan.md) 19 节。
-- Qwen4-35B-A3B（W4A8）tiny fp32 模型与 transformers `Qwen4ExpForCausalLM` 对照：prefill logits 最大误差 < 2e-3、余弦 > 0.9999，cached decode 逐 token 一致；量化格式（dense int8 / embed 打包 / int4 专家重打包）与官方 bf16 checkpoint 逐元素核对；真实 msModelSlim W4A8 checkpoint（14 shard，加载 17.4 s）在 3080 Ti 12GB + 5070 Ti 16GB 双卡按层切分（16 / 24 层），CUDA Graph 贪心 decode 50–56 tok/s（含 graph 捕获的 128 token 端到端 48–51 tok/s），显存 allocated 8.33 / 11.97 GiB、峰值 9.24 / 12.86 GiB，checkpoint smoke 测试（"The capital of France is" → " Paris"）通过，详见 [docs/plan.md](docs/plan.md) 20 节。
+- Qwen4-35B-A3B（W4A8）tiny fp32 模型与 transformers `Qwen4ExpForCausalLM` 对照：prefill logits 最大误差 < 2e-3、余弦 > 0.9999，cached decode 逐 token 一致；量化格式（dense int8 / embed 打包 / int4 专家重打包）与官方 bf16 checkpoint 逐元素核对；真实 msModelSlim W4A8 checkpoint（14 shard，加载 17.4 s）在 3080 Ti 12GB + 5070 Ti 16GB 双卡按层切分（16 / 24 层）可运行；开启 `--dense-quantized` 后稳态 decode ~136 tok/s（7.1 ms/tok 中位数，显存 allocated 7.73 / 10.63 GiB），checkpoint smoke 测试（"The capital of France is" → " Paris"）通过，详见 [docs/qwen4-35b-a3b/README.md](docs/qwen4-35b-a3b/README.md)。
 
 ## 目录结构
 
@@ -376,6 +375,28 @@ tinyinfer/
 ├── tests/
 └── docs/plan.md      # 设计、里程碑 M0–M13、数值与实测记录
 ```
+
+## 参考与致谢
+
+模型实现、算子语义与推理流程参考了以下开源项目（仅用于语义对齐 / 数值对照，非运行时依赖）：
+
+- [SGLang](https://github.com/sgl-project/sglang)：整体模块划分与 `forward` 签名、paged KV cache / slot 映射、Qwen3.5 模型移植与 mHC（`hyperconnection` / `hc_combine_norm`）算子语义
+- [FlashInfer](https://github.com/flashinfer-ai/flashinfer)：paged KV cache 追加、`merge_state` / base-2 LSE、RMSNorm 与门控激活等 tinyops 算子语义
+- [vLLM](https://github.com/vllm-project/vllm)：`moe_align_block_size` MoE 分块布局、`reshape_and_cache_flash` 写入语义、AWQ 打包顺序约定
+- [AutoAWQ](https://github.com/casper-hansen/AutoAWQ)：AWQ int4 打包顺序与量化语义对照
+- [CUTLASS](https://github.com/NVIDIA/cutlass)：tinyops `linear` / `linear_w8a8` 的 int8 Tensor Core GEMM 后端
+- [seppia](https://github.com/sfumato-ai/seppia)：Qwen4 单卡 GPU 专家缓存（pinned host + GPU LRU 槽位池）、spill MoE、fill split / shared expert 重叠、DFlash2 投机解码参考与 profile 基线
+- [tinyops](https://github.com/yunfei-liu-coding/tinyops)：全部手写算子库
+- [HuggingFace transformers](https://github.com/huggingface/transformers)：Qwen3.5-4B、Qwen4Exp、Whisper-large-v3、Qwen2（CosyVoice2 LLM）、Qwen3-VL 文本塔与 PaddleOCR-VL 的参考实现与精度基准
+- [HuggingFace diffusers](https://github.com/huggingface/diffusers)：Qwen-Image-2.1 的 DiT / VAE / pipeline 参考实现
+- [openpi](https://github.com/Physical-Intelligence/openpi)（RUABench-Policy/upstream_deps/openpi）：pi0.5 VLA 模型结构、预处理管线与 JAX 参考输出；RUABench 提供 `ruabench.pi05.v1` 协议与 checkpoint
+- [FunASR](https://github.com/modelscope/FunASR)：Paraformer-large 模型、CIF、WavFrontend / LFR / CMVN 与 fbank 语义
+- [F5-TTS](https://github.com/SWivid/F5-TTS)、[Matcha-TTS](https://github.com/shivammehta25/Matcha-TTS)、[Vocos](https://github.com/gemelo-ai/vocos)、[x-transformers](https://github.com/lucidrains/x-transformers)：F5-TTS 流匹配 DiT、CFM 调度器、RoPE 布局与 mel 声码器参考实现
+- [CosyVoice](https://github.com/FunAudioLLM/CosyVoice)、[3D-Speaker](https://github.com/modelscope/3D-Speaker)：CosyVoice2 LLM / flow / HiFT 声码器、SpeechTokenizerV2（s3tokenizer）与 CAM++ 说话人编码器参考实现（并与 onnxruntime 导出对照）
+- [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)：PaddleOCR-VL 模型（checkpoint 自带 `modeling_paddleocr_vl.py`）与图像预处理参考
+- [Whisper](https://github.com/openai/whisper)：Whisper-large-v3 模型与转写流程参考（经 transformers 对照）
+- [ModelScope](https://github.com/modelscope/modelscope)：预量化 / 公开 checkpoint 来源（如 `Eco-Tech/Qwen4-35B-A3B-w4a8`、`iic/CosyVoice2-0.5B`、`AI-ModelScope/whisper-large-v3`、`PaddlePaddle/PaddleOCR-VL`），Qwen4 权重为 msModelSlim W4A8 格式
+- [PyTorch](https://github.com/pytorch/pytorch)：自定义算子扩展（`TORCH_LIBRARY`）与 CUDA Graph 基础设施
 
 ## 文档与 License
 
