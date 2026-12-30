@@ -73,6 +73,28 @@ __all__ = [
 ]
 
 
+# Per-device auxiliary stream and events used to overlap the shared expert and
+# the MoE cache "down" plane fill with the main-stream router/routed-expert
+# work. Created lazily before any CUDA graph capture and reused across layers
+# and captured graphs (layers are strictly serialized by join events).
+_AUX_RESOURCES: dict[int, tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event,
+                                torch.cuda.Event, torch.cuda.Event]] = {}
+
+
+def _aux_resources(device: torch.device):
+    key = device.index if device.index is not None else torch.cuda.current_device()
+    resources = _AUX_RESOURCES.get(key)
+    if resources is None:
+        stream = torch.cuda.Stream(device=device)
+        fork_ev = torch.cuda.Event()
+        join_ev = torch.cuda.Event()
+        up_ev = torch.cuda.Event()
+        down_ev = torch.cuda.Event()
+        resources = (stream, fork_ev, join_ev, up_ev, down_ev)
+        _AUX_RESOURCES[key] = resources
+    return resources
+
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -905,6 +927,7 @@ class Qwen4Experts(nn.Module):
         gpu_slots: int | None = None,
         expert_cache: bool = False,
         hot_experts: list[int] | None = None,
+        expert_spill: bool = False,
     ) -> None:
         super().__init__()
         self.num_experts = config.num_experts
@@ -945,6 +968,9 @@ class Qwen4Experts(nn.Module):
             self.num_slots = self.num_experts
         self._decode_sorted_ids: dict[tuple[int, int], torch.Tensor] = {}
         self._assign_sorted_ids_cache: dict[tuple[int, int], torch.Tensor] = {}
+        self.spill_enabled = False
+        self.spill_requested = bool(expert_spill)
+        self.spill_token: int | None = None
         if awq:
             # AWQ int4: qweight (S, K, N // 8), scales (S, 1, N), qzeros (S, 1, N // 8)
             self.gate_up_proj = None
@@ -1106,6 +1132,7 @@ class Qwen4Experts(nn.Module):
                 self.register_buffer("slot_of_id", None, persistent=False)
                 self.hot_ids = []
                 self.hit_counts = None
+                self._init_spill(dtype, device)
             else:
                 self.host_gate_up_qweight = None
                 self.host_gate_up_scales = None
@@ -1124,6 +1151,51 @@ class Qwen4Experts(nn.Module):
                 torch.empty(self.num_experts, self.hidden, self.intermediate, dtype=dtype, device=device),
                 requires_grad=False,
             )
+
+    def _init_spill(self, dtype: torch.dtype, device: torch.device) -> None:
+        """Register this layer for async CPU evaluation of off-card experts."""
+        self.spill_enabled = bool(
+            self.spill_requested and self.cache and device.type == "cuda" and dtype == torch.bfloat16
+        )
+        if not self.spill_enabled:
+            return
+        max_rows = 8
+        self._spill_max_rows = max_rows
+        self._spill_mapped = torch.zeros(
+            max_rows * self.top_k, dtype=torch.int32, device=device
+        )
+        self._spill_weights = torch.zeros(
+            max_rows * self.top_k, dtype=torch.float32, device=device
+        )
+        self._spill_ids_host = torch.zeros(
+            max_rows * self.top_k, dtype=torch.int32, pin_memory=True
+        )
+        self._spill_x_host = torch.zeros(
+            max_rows * self.hidden, dtype=torch.float32, pin_memory=True
+        )
+        self._spill_w_host = torch.zeros(
+            max_rows * self.top_k, dtype=torch.float32, pin_memory=True
+        )
+        self._spill_assign_host = torch.zeros(
+            max_rows * self.top_k * self.hidden, dtype=torch.float32, pin_memory=True
+        )
+        self.spill_token = tinyops.spill_moe_register(
+            self.host_gate_up_qweight,
+            self.host_gate_up_scales,
+            self.host_down_qweight,
+            self.host_down_scales,
+            self._spill_ids_host,
+            self._spill_x_host,
+            self._spill_w_host,
+            self._spill_assign_host,
+            self.hidden,
+            self.intermediate,
+            self.top_k,
+            max_rows,
+        )
+
+    def _disable_spill(self) -> None:
+        self.spill_enabled = False
 
     def _decode_block_layout(self, device: torch.device, block_m: int) -> torch.Tensor:
         """Static ``sorted_token_ids`` for a single decode token.
@@ -1157,6 +1229,7 @@ class Qwen4Experts(nn.Module):
         x: torch.Tensor,
         expert_ids_in: torch.Tensor,
         block_m: int | None = None,
+        down_ready: torch.cuda.Event | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, int, int, int]:
         """Run the AWQ W4A8 grouped GEMM pipeline and return padded down outputs."""
         num_tokens = x.shape[0]
@@ -1201,6 +1274,8 @@ class Qwen4Experts(nn.Module):
             out_dtype=x.dtype,
         )
         act_q, act_scale = tinyops.silu_and_mul_quant_split(gate_up, self.intermediate)
+        if down_ready is not None:
+            torch.cuda.current_stream(x.device).wait_event(down_ready)
         down = tinyops.grouped_gemm_w4a8(
             act_q,
             act_scale,
@@ -1273,8 +1348,21 @@ class Qwen4Experts(nn.Module):
             self.hit_counts,
         )
 
-    def _cache_map(self, expert_ids: torch.Tensor) -> torch.Tensor:
-        """Remap expert ids to GPU LRU slots and stream missing experts in."""
+    def _cache_map(
+        self,
+        expert_ids: torch.Tensor,
+        *,
+        split_aux: torch.cuda.Stream | None = None,
+        up_event: torch.cuda.Event | None = None,
+        down_event: torch.cuda.Event | None = None,
+    ) -> torch.Tensor:
+        """Remap expert ids to GPU LRU slots and stream missing experts in.
+
+        When ``split_aux`` is given the gate_up plane is copied on the current
+        stream and the down plane on the auxiliary stream after ``up_event``
+        (recorded once the gate_up plane is in place), overlapping the down
+        copy with the main stream's gate_up GEMM.
+        """
         ids = expert_ids.reshape(-1).contiguous()
         mapped = tinyops.moe_cache_remap(
             ids,
@@ -1286,7 +1374,7 @@ class Qwen4Experts(nn.Module):
             self.cache_job_slot,
             self.cache_stats,
         )
-        tinyops.moe_cache_fill(
+        fill_args = (
             self.host_gate_up_qweight,
             self.host_gate_up_scales,
             self.host_down_qweight,
@@ -1299,6 +1387,16 @@ class Qwen4Experts(nn.Module):
             self.cache_job_slot,
             self.cache_ctl,
         )
+        if split_aux is not None and up_event is not None and down_event is not None:
+            device = ids.device
+            tinyops.moe_cache_fill(*fill_args, plane_mask=1)
+            up_event.record(torch.cuda.current_stream(device))
+            with torch.cuda.device(device), torch.cuda.stream(split_aux):
+                split_aux.wait_event(up_event)
+                tinyops.moe_cache_fill(*fill_args, plane_mask=2)
+                down_event.record(split_aux)
+        else:
+            tinyops.moe_cache_fill(*fill_args, plane_mask=3)
         return mapped.view_as(expert_ids)
 
     def _promote_experts(self, experts: list[int], slots: list[int]) -> None:
@@ -1361,6 +1459,11 @@ class Qwen4Experts(nn.Module):
         topk_ids: torch.Tensor,
         shared: torch.Tensor,
         gate_w: torch.Tensor,
+        *,
+        aux: torch.cuda.Stream | None = None,
+        up_event: torch.cuda.Event | None = None,
+        down_event: torch.cuda.Event | None = None,
+        shared_ready: torch.cuda.Event | None = None,
     ) -> torch.Tensor | None:
         """Fused MoE epilogue when the assignment layout is trivial; None otherwise."""
         if not self.awq or self.hybrid:
@@ -1368,15 +1471,57 @@ class Qwen4Experts(nn.Module):
         num_tokens = x.shape[0]
         if num_tokens < 1 or num_tokens > 8 or topk_ids.shape[1] != self.top_k:
             return None
+        if self.spill_enabled and self.cache:
+            rows = num_tokens
+            mapped = self._spill_mapped[: rows * self.top_k].view(rows, self.top_k)
+            w_gpu = self._spill_weights[: rows * self.top_k].view(rows, self.top_k)
+            tinyops.spill_moe_ring(
+                self.spill_token,
+                topk_ids.contiguous(),
+                x,
+                topk_weights.contiguous(),
+                self.cache_expert_slot,
+                mapped,
+                w_gpu,
+                self.cache_stats,
+            )
+            down, _, top_k, tokens, block_m = self._awq_gpu_down(x, mapped, block_m=16)
+            if block_m != 1:
+                return None
+            if shared_ready is not None:
+                torch.cuda.current_stream(x.device).wait_event(shared_ready)
+            return tinyops.spill_moe_finalize(
+                down,
+                w_gpu,
+                topk_weights.contiguous(),
+                shared.contiguous(),
+                x.contiguous(),
+                gate_w.contiguous(),
+                self.spill_token,
+                top_k,
+                tokens,
+            )
         if self.cache and num_tokens * self.top_k > self.num_slots:
             return None
+        split = self.cache and aux is not None and up_event is not None and down_event is not None
         if self.cache:
-            mapped = self._cache_map(topk_ids.contiguous())
+            mapped = self._cache_map(
+                topk_ids.contiguous(),
+                split_aux=aux if split else None,
+                up_event=up_event if split else None,
+                down_event=down_event if split else None,
+            )
         else:
             mapped = topk_ids.contiguous()
-        down, _, top_k, tokens, block_m = self._awq_gpu_down(x, mapped, block_m=16)
+        down, _, top_k, tokens, block_m = self._awq_gpu_down(
+            x, mapped, block_m=16, down_ready=down_event if split else None
+        )
         if block_m != 1:
+            if split:
+                torch.cuda.current_stream(x.device).wait_event(down_event)
             return None
+        if shared_ready is not None:
+            torch.cuda.current_stream(x.device).wait_event(shared_ready)
         return tinyops.moe_finalize_shared(
             down,
             topk_weights.contiguous(),
@@ -1447,6 +1592,7 @@ class Qwen4MoE(nn.Module):
         expert_cache: bool = False,
         dense_quantized: bool = False,
         hot_experts: list[int] | None = None,
+        expert_spill: bool = False,
     ) -> None:
         super().__init__()
         hidden = config.hidden_size
@@ -1461,6 +1607,7 @@ class Qwen4MoE(nn.Module):
             gpu_slots=gpu_slots,
             expert_cache=expert_cache,
             hot_experts=hot_experts,
+            expert_spill=expert_spill,
         )
         # The shared expert is bf16 in the W4A8 checkpoint; expert-cache mode
         # optionally quantizes it to W8A8 on load to save bandwidth and memory.
@@ -1474,27 +1621,87 @@ class Qwen4MoE(nn.Module):
         self.shared_expert_gate_weight = nn.Parameter(
             torch.empty(hidden, dtype=dtype, device=device), requires_grad=False
         )
+        if dense_quantized and device.type == "cuda":
+            self.register_buffer(
+                "_swiglu_sw",
+                torch.zeros(8, self.shared_inter, dtype=torch.float32, device=device),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_swiglu_max",
+                torch.zeros(8, dtype=torch.int32, device=device),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_swiglu_ctr",
+                torch.zeros(8, dtype=torch.int32, device=device),
+                persistent=False,
+            )
+        else:
+            self._swiglu_sw = None
+            self._swiglu_max = None
+            self._swiglu_ctr = None
+
+    def _shared_forward(self, x: torch.Tensor) -> torch.Tensor:
+        inter = self.shared_inter
+        if self.shared_down.weight_q is not None:
+            if (
+                self._swiglu_sw is not None
+                and self.shared_gate_up.weight_q is not None
+                and x.device.type == "cuda"
+                and 1 <= x.shape[0] <= 8
+            ):
+                shared_q, shared_scale = tinyops.linear_w8a8_swiglu_quant(
+                    x,
+                    self.shared_gate_up.weight_q,
+                    self.shared_gate_up.weight_scale,
+                    self._swiglu_sw,
+                    self._swiglu_max,
+                    self._swiglu_ctr,
+                    inter,
+                )
+                return self.shared_down.forward_quant(shared_q, shared_scale, x.dtype)
+            gate_up = self.shared_gate_up(x)
+            shared_q, shared_scale = tinyops.silu_and_mul_quant_split(gate_up, inter)
+            return self.shared_down.forward_quant(shared_q, shared_scale, x.dtype)
+        gate_up = self.shared_gate_up(x)
+        gate = gate_up[:, :inter].contiguous()
+        up = gate_up[:, inter:].contiguous()
+        return self.shared_down(tinyops.silu_and_mul(gate, up))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x.contiguous()
-        gate_up = self.shared_gate_up(x)
-        inter = self.shared_inter
-        if self.shared_down.weight_q is not None:
-            shared_q, shared_scale = tinyops.silu_and_mul_quant_split(gate_up, inter)
-            shared = self.shared_down.forward_quant(shared_q, shared_scale, x.dtype)
+        device = x.device
+        aux = up_event = down_event = join_event = None
+        if device.type == "cuda" and 1 <= x.shape[0] <= 8:
+            aux, fork_event, join_event, up_event, down_event = _aux_resources(device)
+            main = torch.cuda.current_stream(device)
+            fork_event.record(main)
+            aux.wait_event(fork_event)
+            with torch.cuda.device(device), torch.cuda.stream(aux):
+                shared = self._shared_forward(x)
+            join_event.record(aux)
         else:
-            gate = gate_up[:, :inter].contiguous()
-            up = gate_up[:, inter:].contiguous()
-            shared = self.shared_down(tinyops.silu_and_mul(gate, up))
+            shared = self._shared_forward(x)
         logits = tinyops.router_gemv(x, self.router_weight)
         weights, ids = tinyops.topk_softmax(logits, self.top_k, normalize=self.norm_topk_prob)
         fused = self.experts.forward_with_shared(
-            x, weights, ids, shared, self.shared_expert_gate_weight
+            x,
+            weights,
+            ids,
+            shared,
+            self.shared_expert_gate_weight,
+            aux=aux,
+            up_event=up_event,
+            down_event=down_event,
+            shared_ready=join_event,
         )
         if fused is not None:
             return fused
-        shared = tinyops.shared_expert_gate(x, self.shared_expert_gate_weight, shared.contiguous())
         routed = self.experts(x, weights, ids)
+        if join_event is not None:
+            torch.cuda.current_stream(device).wait_event(join_event)
+        shared = tinyops.shared_expert_gate(x, self.shared_expert_gate_weight, shared.contiguous())
         return routed + shared
 
 
@@ -1507,6 +1714,7 @@ class Qwen4HyperConnection(nn.Module):
         dtype: torch.dtype,
         device: torch.device,
         use_combine: bool = True,
+        quantized: bool = False,
     ) -> None:
         super().__init__()
         self.hc = config.hc_count
@@ -1522,6 +1730,34 @@ class Qwen4HyperConnection(nn.Module):
         self.input_mix_weight_up = nn.Parameter(
             torch.empty(hc_hidden, config.hc_lowrank, dtype=dtype, device=device), requires_grad=False
         )
+        self._int8 = bool(quantized)
+        self._int8_ready = False
+        if self._int8:
+            self.register_buffer(
+                "input_mix_weight_down_q",
+                torch.empty(config.hc_lowrank, hc_hidden, dtype=torch.int8, device=device),
+                persistent=False,
+            )
+            self.register_buffer(
+                "input_mix_weight_down_scale",
+                torch.empty(config.hc_lowrank, dtype=torch.float32, device=device),
+                persistent=False,
+            )
+            self.register_buffer(
+                "input_mix_weight_up_q",
+                torch.empty(hc_hidden, config.hc_lowrank, dtype=torch.int8, device=device),
+                persistent=False,
+            )
+            self.register_buffer(
+                "input_mix_weight_up_scale",
+                torch.empty(hc_hidden, dtype=torch.float32, device=device),
+                persistent=False,
+            )
+        else:
+            self.input_mix_weight_down_q = None
+            self.input_mix_weight_down_scale = None
+            self.input_mix_weight_up_q = None
+            self.input_mix_weight_up_scale = None
         if use_combine:
             self.block_inject_weight = nn.Parameter(
                 torch.empty(self.hc, hc_hidden, dtype=dtype, device=device), requires_grad=False
@@ -1529,10 +1765,48 @@ class Qwen4HyperConnection(nn.Module):
         else:
             self.block_inject_weight = None
 
+    def _ensure_int8(self) -> None:
+        """Quantize the mHC mix weights to per-row symmetric int8 once and free the fp copies."""
+        if not self._int8 or self._int8_ready:
+            return
+        with torch.no_grad():
+            for w, q, s in (
+                (
+                    self.input_mix_weight_down,
+                    self.input_mix_weight_down_q,
+                    self.input_mix_weight_down_scale,
+                ),
+                (
+                    self.input_mix_weight_up,
+                    self.input_mix_weight_up_q,
+                    self.input_mix_weight_up_scale,
+                ),
+            ):
+                wf = w.detach().float()
+                max_abs = wf.abs().amax(dim=1)
+                scale = max_abs / 127.0
+                inv = torch.where(scale > 0, 1.0 / scale, torch.zeros_like(scale))
+                q.copy_(torch.round(wf * inv[:, None]).clamp_(-127, 127).to(torch.int8))
+                s.copy_(scale)
+                w.data = torch.empty(0, dtype=w.dtype, device=w.device)
+        self._int8_ready = True
+
     def mix(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(normed_streams, mixed_sublayer_input)``."""
         if not x.is_contiguous():
             x = x.contiguous()
+        if self._int8:
+            self._ensure_int8()
+            return tinyops.fused_hc_mix_int8(
+                x,
+                self.hc_norm_weight,
+                self.input_mix_weight_down_q,
+                self.input_mix_weight_down_scale,
+                self.input_mix_weight_up_q,
+                self.input_mix_weight_up_scale,
+                self.hc,
+                self.eps,
+            )
         return tinyops.fused_hc_mix(
             x,
             self.hc_norm_weight,
@@ -1540,6 +1814,27 @@ class Qwen4HyperConnection(nn.Module):
             self.input_mix_weight_up,
             self.hc,
             self.eps,
+        )
+
+    def mix_normed(self, normed: torch.Tensor) -> torch.Tensor:
+        """Apply the mHC mix to an already-normalized stream tensor."""
+        if not normed.is_contiguous():
+            normed = normed.contiguous()
+        if self._int8:
+            self._ensure_int8()
+            return tinyops.hc_mix_int8(
+                normed,
+                self.input_mix_weight_down_q,
+                self.input_mix_weight_down_scale,
+                self.input_mix_weight_up_q,
+                self.input_mix_weight_up_scale,
+                self.hc,
+            )
+        return tinyops.hc_mix(
+            normed,
+            self.input_mix_weight_down,
+            self.input_mix_weight_up,
+            self.hc,
         )
 
     def combine(
@@ -1736,6 +2031,7 @@ class Qwen4DecoderLayer(nn.Module):
         expert_cache: bool = False,
         dense_quantized: bool = False,
         hot_experts: list[int] | None = None,
+        expert_spill: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -1762,9 +2058,14 @@ class Qwen4DecoderLayer(nn.Module):
             expert_cache=expert_cache,
             dense_quantized=dense_quantized,
             hot_experts=hot_experts,
+            expert_spill=expert_spill,
         )
-        self.attn_hc = Qwen4HyperConnection(config, dtype, device, use_combine=True)
-        self.mlp_hc = Qwen4HyperConnection(config, dtype, device, use_combine=True)
+        self.attn_hc = Qwen4HyperConnection(
+            config, dtype, device, use_combine=True, quantized=dense_quantized
+        )
+        self.mlp_hc = Qwen4HyperConnection(
+            config, dtype, device, use_combine=True, quantized=dense_quantized
+        )
         self.ple = (
             Qwen4PLE(config, ple_layer_index, dtype, device, quantized=dense_quantized)
             if ple_layer_index is not None
@@ -1808,12 +2109,7 @@ class Qwen4DecoderLayer(nn.Module):
             self.hc,
             self.eps,
         )
-        mixed_mlp = tinyops.hc_mix(
-            normed_mlp.contiguous(),
-            self.mlp_hc.input_mix_weight_down,
-            self.mlp_hc.input_mix_weight_up,
-            self.hc,
-        )
+        mixed_mlp = self.mlp_hc.mix_normed(normed_mlp)
         mlp_out = self.mlp(mixed_mlp)
         return tinyops.hc_combine(
             mlp_out.contiguous(),
@@ -2108,7 +2404,9 @@ class Qwen4MTP(nn.Module):
             quantized=True,
             dense_quantized=True,
         )
-        self.head_hc = Qwen4HyperConnection(config, dtype, device, use_combine=False)
+        self.head_hc = Qwen4HyperConnection(
+            config, dtype, device, use_combine=False, quantized=True
+        )
         rotary = RotaryEmbedding(
             config.rotary_dim, config.mtp_rope_theta, config.max_position_embeddings, device=device
         )
@@ -2465,12 +2763,7 @@ class _Qwen4HybridDecodeGraph:
             layer.hc,
             layer.eps,
         )
-        mixed_mlp = tinyops.hc_mix(
-            normed_mlp.contiguous(),
-            layer.mlp_hc.input_mix_weight_down,
-            layer.mlp_hc.input_mix_weight_up,
-            layer.hc,
-        ).contiguous()
+        mixed_mlp = layer.mlp_hc.mix_normed(normed_mlp).contiguous()
         moe = layer.mlp
         inter = moe.shared_inter
         gate_up = moe.shared_gate_up(mixed_mlp)
@@ -3584,6 +3877,7 @@ class Qwen4ForCausalLM(nn.Module):
         mtp: bool = False,
         dflash2_config: DFlash2Config | None = None,
         dflash2_quantized: bool = False,
+        expert_spill: bool = False,
     ) -> None:
         super().__init__()
         if devices is None:
@@ -3718,16 +4012,22 @@ class Qwen4ForCausalLM(nn.Module):
                     expert_cache=expert_cache,
                     dense_quantized=self.dense_quantized,
                     hot_experts=hot_rankings[layer_id] if hot_rankings is not None else None,
+                    expert_spill=expert_spill,
                 )
                 for layer_id in range(config.num_hidden_layers)
             ]
         )
         last_device = self.devices[-1]
-        self.mixer = Qwen4HyperConnection(config, dtype, last_device, use_combine=False)
+        self.mixer = Qwen4HyperConnection(
+            config, dtype, last_device, use_combine=False, quantized=self.dense_quantized
+        )
         # lm_head stays in bf16 in the W4A8 checkpoint; expert-cache mode quantizes it on load.
         self.lm_head = Qwen4Linear(
             config.hidden_size, config.vocab_size, dtype, last_device, self.dense_quantized
         )
+        if len(self.devices) != 1 or self.devices[0].type != "cuda":
+            for layer in self.layers:
+                layer.mlp.experts._disable_spill()
         self.mtp = Qwen4MTP(config, dtype, last_device) if mtp else None
         self.dflash2 = (
             DFlash2Model(dflash2_config, dtype, last_device, quantized=dflash2_quantized)
@@ -3969,6 +4269,19 @@ class Qwen4ForCausalLM(nn.Module):
     def new_state(self, max_seq_len: int | None = None, block_size: int = 64) -> Qwen4State:
         return Qwen4State(self, max_seq_len=max_seq_len, block_size=block_size)
 
+    def _prepare_mhc_quant(self) -> None:
+        """Quantize mHC mix weights to int8 (dense-quantized models) before first use."""
+        if not self.dense_quantized:
+            return
+        for layer in self.layers:
+            layer.attn_hc._ensure_int8()
+            layer.mlp_hc._ensure_int8()
+        self.mixer._ensure_int8()
+        if self.mtp is not None:
+            self.mtp.layer.attn_hc._ensure_int8()
+            self.mtp.layer.mlp_hc._ensure_int8()
+            self.mtp.head_hc._ensure_int8()
+
     @torch.no_grad()
     def forward(
         self,
@@ -3983,6 +4296,7 @@ class Qwen4ForCausalLM(nn.Module):
         tap_out: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run ``input_ids`` (``(T,)`` or ``(1, T)``) and return logits ``(T or keep, vocab)``."""
+        self._prepare_mhc_quant()
         if state is None:
             state = self.new_state()
         if input_ids.dim() == 2 and input_ids.shape[0] == 1:
@@ -4082,6 +4396,7 @@ class Qwen4ForCausalLM(nn.Module):
         dflash2_drafts: int | None = None,
     ) -> list[int]:
         """Greedy / sampled generation for one prompt sequence."""
+        self._prepare_mhc_quant()
         if state is None:
             state = self.new_state()
         ids = torch.as_tensor(input_ids, dtype=torch.int64).reshape(-1)
@@ -4153,6 +4468,7 @@ class Qwen4ForCausalLM(nn.Module):
         if dflash2:
             if self.dflash2 is None or self.hybrid_moe:
                 return None
+            self._prepare_mhc_quant()
             if not self.devices or not all(device.type == "cuda" for device in self.devices):
                 return None
             max_drafts = self.dflash2.config.num_draft_tokens
@@ -4189,6 +4505,7 @@ class Qwen4ForCausalLM(nn.Module):
             return runner
         if self.mtp is None or self.hybrid_moe:
             return None
+        self._prepare_mhc_quant()
         if len(self.devices) != 1 or self.devices[0].type != "cuda":
             return None
         if state.seq_len != 0 or mtp_steps < 1:
@@ -4211,6 +4528,7 @@ class Qwen4ForCausalLM(nn.Module):
             return None
         if not all(device.type == "cuda" for device in self.devices):
             return None
+        self._prepare_mhc_quant()
         graph = self._decode_graph
         if graph is not None and graph.state is state:
             return graph
