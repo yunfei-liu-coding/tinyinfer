@@ -279,6 +279,80 @@ def test_scheduler_synthetic() -> None:
     print("scheduler synthetic ok")
 
 
+def test_scheduler_prefix_cache() -> None:
+    block_size = 4
+    interval = 8
+    shared = [1, 5, 9, 3, 7, 2, 11, 4]
+    prompt_a = shared + [8, 6, 10, 12]
+    prompt_b = shared + [13, 14, 15, 16, 17]
+    num_new = 4
+    hf_model = make_tiny_hf_model()
+    with tempfile.TemporaryDirectory() as tmp:
+        hf_model.save_pretrained(tmp)
+        config = ModelConfig.from_pretrained(tmp)
+        model = load_model(tmp, device=torch.device("cpu"), dtype=torch.float32)
+        model.eval()
+
+        def run(prompts: list[list[int]], enable: bool):
+            runner = ModelRunner(
+                model, config, max_seq_len=64, block_size=block_size, num_slots=2
+            )
+            scheduler = Scheduler(
+                runner,
+                config,
+                max_running_reqs=2,
+                max_num_batched_tokens=64,
+                max_context_len=64,
+                prefix_cache=enable,
+                prefix_cache_state_interval=interval,
+                prefix_cache_max_states=4,
+            )
+            reqs = [
+                scheduler.add_request(prompt, SamplingParams(max_new_tokens=num_new))
+                for prompt in prompts
+            ]
+            _drain(scheduler)
+            return reqs, scheduler, runner
+
+        ref_a, _, _ = run([prompt_a], False)
+        ref_b, _, _ = run([prompt_b], False)
+
+        # Sequential requests sharing a prefix: the second reuses the cached KV
+        # blocks and the GDN state checkpoint captured at the 8-token boundary.
+        runner = ModelRunner(
+            model, config, max_seq_len=64, block_size=block_size, num_slots=2
+        )
+        scheduler = Scheduler(
+            runner,
+            config,
+            max_running_reqs=2,
+            max_num_batched_tokens=64,
+            max_context_len=64,
+            prefix_cache=True,
+            prefix_cache_state_interval=interval,
+            prefix_cache_max_states=4,
+        )
+        req_a = scheduler.add_request(prompt_a, SamplingParams(max_new_tokens=num_new))
+        _drain(scheduler)
+        assert req_a.output_ids == ref_a[0].output_ids
+        assert scheduler.prefix_cache_stats["hits"] == 0
+        assert scheduler.prefix_cache.num_states >= 1
+
+        req_b = scheduler.add_request(prompt_b, SamplingParams(max_new_tokens=num_new))
+        _drain(scheduler)
+        assert req_b.output_ids == ref_b[0].output_ids
+        stats = scheduler.prefix_cache_stats
+        assert stats["queries"] == 2
+        assert stats["hits"] == 1
+        assert stats["matched_tokens"] == 8
+        assert stats["checkpoint_hits"] == 1
+        assert stats["prefill_tokens"] == len(prompt_a) + (len(prompt_b) - 8)
+        # Cached blocks stay evictable, so no blocks are leaked.
+        assert runner.kv_pool.num_available_blocks == runner.kv_pool.num_blocks
+        assert len(scheduler.free_slots) == 2
+    print("scheduler prefix cache ok")
+
+
 def test_scheduler_real() -> None:
     _require_checkpoint()
     from transformers import AutoTokenizer
@@ -342,6 +416,7 @@ def main() -> int:
     test_sampler_params()
     test_pool_management()
     test_scheduler_synthetic()
+    test_scheduler_prefix_cache()
     if not os.path.isdir(MODEL_PATH):
         print(f"checkpoint not found: {MODEL_PATH}")
         return 1

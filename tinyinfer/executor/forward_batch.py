@@ -31,6 +31,11 @@ class ForwardBatch:
     # model forward sets a fresh list, full-attention layers append to it instead
     # of scattering immediately, and the step end flushes all layers in one kernel.
     pending_kv: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None
+    # Prefix-cache metadata for the ragged prefill sequences (aligned with the
+    # prefill group after the decode rows).
+    prefix_lens: list[int] | None = None  # matched prefix tokens per prefill seq
+    # ``(prefill_seq_idx, global_end_pos) -> StateCaptureBuffer`` for GDN snapshots.
+    prefix_capture: dict[tuple[int, int], object] | None = None
 
     @property
     def num_seqs(self) -> int:

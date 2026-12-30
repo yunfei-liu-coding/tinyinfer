@@ -149,6 +149,9 @@ class ServerArgs:
     max_context_len: int = 32768
     served_model_name: str | None = None
     cuda_graph: bool = True
+    enable_prefix_caching: bool = True
+    prefix_cache_state_interval: int = 256
+    prefix_cache_max_states: int = 4
 
     @property
     def torch_dtype(self) -> torch.dtype:

@@ -69,13 +69,8 @@ class PagedAttentionBackend:
         num_decode = forward_batch.num_decode_seqs
         k_cache, v_cache = kv_pool.layer_kv(layer_id)
         if num_decode == 0:
-            return tinyops.attention_prefill(
-                q,
-                k,
-                v,
-                is_causal=True,
-                sm_scale=self.sm_scale,
-                cu_seqlens_q=forward_batch.cu_seqlens_q,
+            return self._prefill_attention(
+                q, k, v, layer_id, forward_batch, kv_pool, row_offset=0
             )
         k_new = k[:num_decode] if pending is not None else None
         v_new = v[:num_decode] if pending is not None else None
@@ -101,15 +96,75 @@ class PagedAttentionBackend:
             k_new=k_new,
             v_new=v_new,
         )
-        attn_out[num_decode:] = tinyops.attention_prefill(
+        attn_out[num_decode:] = self._prefill_attention(
             q[num_decode:],
             k[num_decode:],
             v[num_decode:],
+            layer_id,
+            forward_batch,
+            kv_pool,
+            row_offset=num_decode,
+        )
+        return attn_out
+
+    def _prefill_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer_id: int,
+        forward_batch: ForwardBatch,
+        kv_pool: KVCachePool,
+        row_offset: int,
+    ) -> torch.Tensor:
+        """Prefill attention over ragged suffix tokens, optionally with cached prefix KV."""
+        prefix_lens = forward_batch.prefix_lens
+        if prefix_lens is None or not any(prefix_lens):
+            return tinyops.attention_prefill(
+                q,
+                k,
+                v,
+                is_causal=True,
+                sm_scale=self.sm_scale,
+                cu_seqlens_q=forward_batch.cu_seqlens_q,
+            )
+        k_cache, v_cache = kv_pool.layer_kv(layer_id)
+        block_size = kv_pool.block_size
+        cu_q = forward_batch.cu_seqlens_q.tolist()
+        k_parts: list[torch.Tensor] = []
+        v_parts: list[torch.Tensor] = []
+        cu_k = [0]
+        for seq_index, raw_prefix_len in enumerate(prefix_lens):
+            prefix_len = int(raw_prefix_len)
+            if prefix_len > 0:
+                if prefix_len % block_size != 0:
+                    raise RuntimeError(
+                        f"prefix length {prefix_len} must be a multiple of block_size {block_size}"
+                    )
+                blocks = forward_batch.block_tables[
+                    row_offset + seq_index, : prefix_len // block_size
+                ].to(torch.int64)
+                positions = torch.arange(prefix_len, dtype=torch.int64, device=q.device)
+                block_ids = blocks[positions // block_size]
+                offsets = positions % block_size
+                k_parts.append(k_cache[block_ids, :, offsets, :])
+                v_parts.append(v_cache[block_ids, :, offsets, :])
+            start, end = int(cu_q[seq_index]), int(cu_q[seq_index + 1])
+            k_parts.append(k[start:end])
+            v_parts.append(v[start:end])
+            cu_k.append(cu_k[-1] + prefix_len + (end - start))
+        k_all = torch.cat(k_parts, dim=0)
+        v_all = torch.cat(v_parts, dim=0)
+        cu_k_tensor = torch.tensor(cu_k, dtype=torch.int32, device=q.device)
+        return tinyops.attention_prefill(
+            q,
+            k_all,
+            v_all,
             is_causal=True,
             sm_scale=self.sm_scale,
             cu_seqlens_q=forward_batch.cu_seqlens_q,
+            cu_seqlens_k=cu_k_tensor,
         )
-        return attn_out
 
 
 class Qwen3_5Attention(nn.Module):

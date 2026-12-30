@@ -101,6 +101,9 @@ class Engine:
             max_num_batched_tokens=args.max_num_batched_tokens,
             max_context_len=args.max_context_len,
             eos_token_ids=eos_token_ids,
+            prefix_cache=args.enable_prefix_caching,
+            prefix_cache_state_interval=args.prefix_cache_state_interval,
+            prefix_cache_max_states=args.prefix_cache_max_states,
         )
         self._incoming: queue.Queue = queue.Queue()
         self._pending: dict[str, _PendingRequest] = {}

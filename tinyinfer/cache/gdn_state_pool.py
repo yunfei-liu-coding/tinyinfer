@@ -43,6 +43,9 @@ class GDNStatePool:
             device=device,
         )
 
+    def layer_index(self, layer_id: int) -> int:
+        return self._layer_index[layer_id]
+
     def layer_state(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         index = self._layer_index[layer_id]
         return self.conv_state[index], self.recurrent_state[index]

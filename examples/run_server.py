@@ -34,6 +34,14 @@ def parse_args() -> ServerArgs:
         default=True,
         help="capture decode-only batches with CUDA Graph (CUDA, tp=pp=1)",
     )
+    parser.add_argument(
+        "--enable-prefix-caching",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="vLLM-style block-hash prefix cache (KV blocks + sparse GDN state checkpoints)",
+    )
+    parser.add_argument("--prefix-cache-state-interval", type=int, default=256)
+    parser.add_argument("--prefix-cache-max-states", type=int, default=4)
     ns = parser.parse_args()
     return ServerArgs(
         model_path=ns.model_path,
@@ -49,6 +57,9 @@ def parse_args() -> ServerArgs:
         max_context_len=ns.max_context_len,
         served_model_name=ns.served_model_name,
         cuda_graph=ns.cuda_graph,
+        enable_prefix_caching=ns.enable_prefix_caching,
+        prefix_cache_state_interval=ns.prefix_cache_state_interval,
+        prefix_cache_max_states=ns.prefix_cache_max_states,
     )
 
 

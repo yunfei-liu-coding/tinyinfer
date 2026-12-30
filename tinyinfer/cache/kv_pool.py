@@ -1,6 +1,7 @@
-"""Paged KV cache pool for the full-attention layers (no radix / prefix sharing)."""
+"""Paged KV cache pool with vLLM-style block-hash prefix sharing."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 
 import tinyops
@@ -12,6 +13,11 @@ class KVCachePool:
 
     Storage layout per layer: ``(num_blocks, num_kv_heads, block_size, head_dim)``,
     matching ``tinyops.attention_decode``.
+
+    Blocks are reference counted. A full block can be registered under a content
+    hash (chain hash of the token prefix); registered blocks stay cached after
+    their request releases them and are evicted LRU only when a new allocation
+    needs a block. Unhashed (partial/private) blocks return to the free list.
     """
 
     def __init__(
@@ -36,20 +42,97 @@ class KVCachePool:
         self.k_cache = torch.empty(shape, dtype=dtype, device=device)
         self.v_cache = torch.empty(shape, dtype=dtype, device=device)
         self._free_blocks = list(range(num_blocks - 1, -1, -1))
+        self._ref_count = [0] * num_blocks
+        self._block_hash: list[str | None] = [None] * num_blocks
+        self._hash_to_block: dict[str, int] = {}
+        # Cached blocks with ref_count == 0, oldest first (LRU eviction order).
+        self._cache_lru: OrderedDict[int, None] = OrderedDict()
 
     @property
     def num_free_blocks(self) -> int:
         return len(self._free_blocks)
 
+    @property
+    def num_available_blocks(self) -> int:
+        """Free blocks plus cached blocks that can be evicted."""
+        return len(self._free_blocks) + len(self._cache_lru)
+
+    @property
+    def num_cached_blocks(self) -> int:
+        return len(self._hash_to_block)
+
     def allocate(self, num_blocks: int) -> list[int]:
-        if num_blocks > len(self._free_blocks):
-            raise RuntimeError(
-                f"KV cache out of blocks: requested {num_blocks}, free {len(self._free_blocks)}"
-            )
-        return [self._free_blocks.pop() for _ in range(num_blocks)]
+        result: list[int] = []
+        for _ in range(num_blocks):
+            if self._free_blocks:
+                block_id = self._free_blocks.pop()
+            elif self._cache_lru:
+                block_id, _ = self._cache_lru.popitem(last=False)
+                self._unregister_block(block_id)
+            else:
+                # Roll back a partially satisfied request.
+                for block_id in result:
+                    self._ref_count[block_id] -= 1
+                    self._free_blocks.append(block_id)
+                raise RuntimeError(
+                    f"KV cache out of blocks: requested {num_blocks}, "
+                    f"available {len(self._free_blocks)}"
+                )
+            self._ref_count[block_id] = 1
+            result.append(block_id)
+        return result
 
     def free(self, block_ids: Sequence[int]) -> None:
-        self._free_blocks.extend(int(block_id) for block_id in block_ids)
+        """Release one reference per block (cached full blocks stay evictable)."""
+        for raw_id in block_ids:
+            block_id = int(raw_id)
+            if self._ref_count[block_id] > 0:
+                self._ref_count[block_id] -= 1
+            if self._ref_count[block_id] != 0:
+                continue
+            if self._block_hash[block_id] is not None:
+                self._cache_lru[block_id] = None
+                self._cache_lru.move_to_end(block_id)
+            else:
+                self._free_blocks.append(block_id)
+
+    def acquire(self, block_id: int) -> None:
+        """Pin an existing (cached) block for a new request."""
+        block_id = int(block_id)
+        self._ref_count[block_id] += 1
+        self._cache_lru.pop(block_id, None)
+
+    def lookup(self, block_hash: str) -> int | None:
+        return self._hash_to_block.get(block_hash)
+
+    def block_hash(self, block_id: int) -> str | None:
+        return self._block_hash[int(block_id)]
+
+    def is_evictable(self, block_id: int) -> bool:
+        return int(block_id) in self._cache_lru
+
+    def register_full(self, block_id: int, block_hash: str) -> bool:
+        """Register a full block under ``block_hash``.
+
+        Returns False when the same hash is already cached by another block (the
+        duplicate stays private to its request and is freed on release).
+        """
+        block_id = int(block_id)
+        if self._block_hash[block_id] is not None:
+            return self._block_hash[block_id] == block_hash
+        if block_hash in self._hash_to_block:
+            return False
+        self._block_hash[block_id] = block_hash
+        self._hash_to_block[block_hash] = block_id
+        if self._ref_count[block_id] == 0:
+            self._cache_lru[block_id] = None
+        return True
+
+    def _unregister_block(self, block_id: int) -> None:
+        block_hash = self._block_hash[block_id]
+        if block_hash is not None and self._hash_to_block.get(block_hash) == block_id:
+            del self._hash_to_block[block_hash]
+        self._block_hash[block_id] = None
 
     def layer_kv(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         index = self._layer_index[layer_id]

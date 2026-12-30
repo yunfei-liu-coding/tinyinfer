@@ -13,6 +13,7 @@ from ..config import ModelConfig
 from ..executor.forward_batch import ForwardBatch
 from ..executor.model_runner import ModelRunner
 from ..sampling.sampler import Sampler, SamplingParams
+from .prefix_cache import PrefixCache
 
 
 class RequestStatus(str, Enum):
@@ -36,6 +37,9 @@ class Request:
     seq_len: int = 0  # tokens currently stored in the KV cache
     prefilled: bool = False
     generator: torch.Generator | None = None
+    # Prefix-cache state.
+    prefix_len: int = 0  # matched cached prefix tokens skipped during prefill
+    block_hashes: list[str | None] = field(default_factory=list)
 
     @property
     def is_finished(self) -> bool:
@@ -70,6 +74,9 @@ class Scheduler:
         max_num_batched_tokens: int = 8192,
         max_context_len: int = 32768,
         eos_token_ids: Sequence[int] = (),
+        prefix_cache: bool = False,
+        prefix_cache_state_interval: int = 256,
+        prefix_cache_max_states: int = 4,
     ) -> None:
         if max_running_reqs <= 0:
             raise ValueError("max_running_reqs must be positive")
@@ -98,6 +105,25 @@ class Scheduler:
         self.running: list[Request] = []
         self._next_request_id = 0
         self._token_seq_ids_cache: dict[int, torch.Tensor] = {}
+        self.prefix_cache_enabled = bool(prefix_cache)
+        self.prefix_cache: PrefixCache | None = (
+            PrefixCache(
+                self.kv_pool,
+                self.gdn_pool,
+                block_size=self.block_size,
+                state_interval=prefix_cache_state_interval,
+                max_states=prefix_cache_max_states,
+            )
+            if self.prefix_cache_enabled
+            else None
+        )
+        self.prefix_cache_stats = {
+            "queries": 0,
+            "hits": 0,
+            "matched_tokens": 0,
+            "prefill_tokens": 0,
+            "checkpoint_hits": 0,
+        }
 
     # ------------------------------------------------------------------ requests
     def add_request(
@@ -171,9 +197,11 @@ class Scheduler:
         needed = math.ceil(seq_len / self.block_size)
         if needed > len(request.block_ids):
             extra = needed - len(request.block_ids)
-            if extra > self.kv_pool.num_free_blocks:
+            if extra > self.kv_pool.num_available_blocks:
                 return False
             request.block_ids.extend(self.kv_pool.allocate(extra))
+            if self.prefix_cache_enabled:
+                request.block_hashes.extend([None] * extra)
             row = torch.tensor(request.block_ids, dtype=torch.int32, device=self.device)
             self.block_tables[request.slot, : len(request.block_ids)] = row
         return True
@@ -182,10 +210,83 @@ class Scheduler:
         if request.block_ids:
             self.kv_pool.free(request.block_ids)
             request.block_ids = []
+        if self.prefix_cache_enabled:
+            request.block_hashes = []
         if request.slot is not None:
             self.block_tables[request.slot].fill_(-1)
             self.free_slots.append(request.slot)
             request.slot = None
+
+    def _register_prefix_blocks(self, requests: Sequence[Request]) -> None:
+        """Register blocks that became full in this step under their chain hashes."""
+        if self.prefix_cache is None:
+            return
+        block_size = self.block_size
+        for request in requests:
+            written_len = len(request.prompt_ids) + len(request.output_ids)
+            full_blocks = min(written_len // block_size, len(request.block_ids))
+            if full_blocks <= 0:
+                continue
+            tokens: list[int] | None = None
+            for block_index in range(full_blocks):
+                block_hash = (
+                    request.block_hashes[block_index]
+                    if block_index < len(request.block_hashes)
+                    else None
+                )
+                if block_hash is None:
+                    if tokens is None:
+                        tokens = request.prompt_ids + request.output_ids
+                    parent = request.block_hashes[block_index - 1] if block_index > 0 else None
+                    block_hash = self.prefix_cache._hash_block(
+                        parent,
+                        tokens[block_index * block_size : (block_index + 1) * block_size],
+                    )
+                    request.block_hashes[block_index] = block_hash
+                self.kv_pool.register_full(request.block_ids[block_index], block_hash)
+
+    def _plan_prefix_captures(
+        self, prefill_reqs: Sequence[Request]
+    ) -> tuple[dict[tuple[int, int], object], dict[tuple[int, int], str]]:
+        """Choose GDN state snapshot boundaries for this step's prefill requests."""
+        if self.prefix_cache is None or not self.prefix_cache.has_gdn or not prefill_reqs:
+            return {}, {}
+        block_size = self.block_size
+        per_request: list[tuple[int, Request, list[int]]] = []
+        for seq_index, request in enumerate(prefill_reqs):
+            positions = self.prefix_cache.capture_positions(
+                len(request.prompt_ids), request.prefix_len
+            )
+            valid = [
+                pos
+                for pos in positions
+                if pos % block_size == 0
+                and pos // block_size <= len(request.block_hashes)
+                and request.block_hashes[pos // block_size - 1] is not None
+            ]
+            per_request.append((seq_index, request, valid))
+        ordered: list[tuple[int, Request, int]] = []
+        # First give every request its latest boundary, then earlier ones (newest first).
+        for seq_index, request, valid in per_request:
+            if valid:
+                ordered.append((seq_index, request, valid[-1]))
+        for seq_index, request, valid in per_request:
+            for pos in reversed(valid[:-1]):
+                ordered.append((seq_index, request, pos))
+        capture_plan: dict[tuple[int, int], object] = {}
+        capture_keys: dict[tuple[int, int], str] = {}
+        planned_keys: set[str] = set()
+        for seq_index, request, pos in ordered:
+            if len(capture_plan) >= self.prefix_cache.max_states:
+                break
+            key = request.block_hashes[pos // block_size - 1]
+            assert key is not None
+            if key in planned_keys or self.prefix_cache.has_state(key):
+                continue
+            planned_keys.add(key)
+            capture_plan[(seq_index, pos)] = self.prefix_cache.new_capture_buffer()
+            capture_keys[(seq_index, pos)] = key
+        return capture_plan, capture_keys
 
     def _finish_request(
         self, request: Request, finish_reason: str, error: str | None = None
@@ -222,19 +323,56 @@ class Scheduler:
         while self.waiting and self.free_slots and budget > 0:
             request = self.waiting[0]
             prompt_len = len(request.prompt_ids)
-            if prompt_len > budget:
+            match = (
+                self.prefix_cache.match(request.prompt_ids)
+                if self.prefix_cache is not None
+                else None
+            )
+            prefix_len = match.prefix_len if match is not None else 0
+            new_tokens = prompt_len - prefix_len
+            if new_tokens > budget:
                 break
-            if not self._ensure_blocks_preview(request, prompt_len):
+            matched_blocks = len(match.block_ids) if match is not None else 0
+            total_blocks = math.ceil(prompt_len / self.block_size)
+            matched_evictable = (
+                sum(1 for block_id in match.block_ids if self.kv_pool.is_evictable(block_id))
+                if match is not None
+                else 0
+            )
+            if total_blocks - matched_blocks > self.kv_pool.num_available_blocks - matched_evictable:
                 break
             self.waiting.popleft()
             self._allocate_slot(request)
+            request.prefix_len = prefix_len
+            if match is not None and prefix_len > 0:
+                for block_id in match.block_ids:
+                    self.kv_pool.acquire(block_id)
+                request.block_ids = list(match.block_ids)
+                request.block_hashes = list(match.block_hashes)
+                row = torch.tensor(request.block_ids, dtype=torch.int32, device=self.device)
+                self.block_tables[request.slot, : len(request.block_ids)] = row
+                if self.prefix_cache is not None:
+                    self.prefix_cache_stats["hits"] += 1
+                    self.prefix_cache_stats["matched_tokens"] += prefix_len
+                    if match.checkpoint_key is not None and self.prefix_cache.has_gdn:
+                        if self.prefix_cache.restore_state(match.checkpoint_key, request.slot):
+                            self.prefix_cache_stats["checkpoint_hits"] += 1
+            else:
+                request.block_ids = []
+                request.block_hashes = []
             assert self._ensure_blocks(request, prompt_len)
+            if self.prefix_cache is not None:
+                prompt_hashes = self.prefix_cache.block_hashes(request.prompt_ids)
+                for block_index in range(min(len(prompt_hashes), len(request.block_hashes))):
+                    request.block_hashes[block_index] = prompt_hashes[block_index]
+                self.prefix_cache_stats["queries"] += 1
+                self.prefix_cache_stats["prefill_tokens"] += new_tokens
             request.seq_len = prompt_len
             request.prefilled = False
             request.status = RequestStatus.RUNNING
             self.running.append(request)
             prefill_reqs.append(request)
-            budget -= prompt_len
+            budget -= new_tokens
 
         # 3. Make sure each decode sequence has room for its new token.
         outputs: list[StepOutput] = []
@@ -263,13 +401,25 @@ class Scheduler:
         seq_lens: list[int] = [request.seq_len + 1 for request in decode_reqs]
         token_seq_ids: list[int] = list(range(num_decode))
         cu_seqlens_q: list[int] = [0]
+        prefix_lens: list[int] | None = (
+            [request.prefix_len for request in prefill_reqs]
+            if self.prefix_cache_enabled and num_prefill > 0
+            else None
+        )
         for j, request in enumerate(prefill_reqs):
             prompt = request.prompt_ids
-            input_ids.extend(prompt)
-            positions.extend(range(len(prompt)))
+            prefix_len = request.prefix_len if self.prefix_cache_enabled else 0
+            suffix = prompt[prefix_len:]
+            input_ids.extend(suffix)
+            positions.extend(range(prefix_len, len(prompt)))
             seq_lens.append(len(prompt))
-            token_seq_ids.extend([num_decode + j] * len(prompt))
-            cu_seqlens_q.append(cu_seqlens_q[-1] + len(prompt))
+            token_seq_ids.extend([num_decode + j] * len(suffix))
+            cu_seqlens_q.append(cu_seqlens_q[-1] + len(suffix))
+
+        capture_plan: dict[tuple[int, int], object] = {}
+        capture_keys: dict[tuple[int, int], str] = {}
+        if num_prefill > 0 and self.prefix_cache is not None:
+            capture_plan, capture_keys = self._plan_prefix_captures(prefill_reqs)
 
         input_ids_tensor = torch.tensor(input_ids, dtype=torch.int64, device=self.device)
         positions_tensor = torch.tensor(positions, dtype=torch.int64, device=self.device)
@@ -297,8 +447,14 @@ class Scheduler:
             ),
             num_decode_seqs=num_decode,
             num_prefill_seqs=num_prefill,
+            prefix_lens=prefix_lens,
+            prefix_capture=capture_plan or None,
         )
         logits = self.runner.execute(input_ids_tensor, positions_tensor, forward_batch)
+        self._register_prefix_blocks(batch_reqs)
+        if capture_plan and self.prefix_cache is not None:
+            for capture_slot, buffer in capture_plan.items():
+                self.prefix_cache.commit_capture(capture_keys[capture_slot], buffer)
         tokens = self.sampler.sample(
             logits,
             [request.sampling_params for request in batch_reqs],

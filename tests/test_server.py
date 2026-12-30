@@ -159,7 +159,7 @@ def test_engine_generate_and_abort() -> None:
             assert len(token_ids) == 4
             assert events[-1].finished and events[-1].finish_reason == "length"
             assert events[-1].error is None
-            assert pool.num_free_blocks == total_blocks
+            assert pool.num_available_blocks == total_blocks
 
             # stop_token_ids ends generation early and excludes the stop token.
             stop_token = token_ids[1]
@@ -173,7 +173,7 @@ def test_engine_generate_and_abort() -> None:
             assert stopped_ids == expected_prefix
             assert len(stopped_ids) <= 2
             assert events[-1].finished and events[-1].finish_reason == "stop"
-            assert pool.num_free_blocks == total_blocks
+            assert pool.num_available_blocks == total_blocks
 
             # Abort mid-generation releases resources and emits an "abort" event.
             events = []
@@ -195,7 +195,7 @@ def test_engine_generate_and_abort() -> None:
             assert finished.wait(30), "abort was not processed"
             assert events[-1].finished and events[-1].finish_reason == "abort"
             assert len([event for event in events if event.token_id is not None]) < 40
-            assert pool.num_free_blocks == total_blocks
+            assert pool.num_available_blocks == total_blocks
 
             # Over-long prompt fails immediately with an error event.
             _, events = _wait_events(engine, [1] * 65, SamplingParams(max_new_tokens=1), timeout=10)
