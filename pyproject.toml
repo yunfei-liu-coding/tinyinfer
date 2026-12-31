@@ -17,6 +17,7 @@ dependencies = [
     "uvicorn",
     "numpy",
     "python-multipart",
+    "httpx",
 ]
 
 [tool.setuptools.packages.find]

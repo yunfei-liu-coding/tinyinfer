@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>tinyinfer GUI</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">ti</div>
+      <div>
+        <h1>tinyinfer</h1>
+        <p>本地模型工作台</p>
+      </div>
+    </div>
+    <nav class="nav" id="nav">
+      <button class="nav-item active" data-page="chat">文本对话</button>
+      <button class="nav-item" data-page="asr">语音识别</button>
+      <button class="nav-item" data-page="tts">语音合成</button>
+      <button class="nav-item" data-page="ocr">OCR 识别</button>
+      <button class="nav-item" data-page="image">图像生成</button>
+      <button class="nav-item" data-page="vla">VLA 策略</button>
+      <button class="nav-item" data-page="models">模型管理</button>
+    </nav>
+    <div class="sidebar-footer">
+      <div class="sidebar-title">GPU 状态</div>
+      <div id="gpu-info" class="gpu-info">读取中...</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <h2 id="page-title">文本对话</h2>
+      <div class="topbar-actions">
+        <span id="global-pill" class="pill">就绪</span>
+      </div>
+    </header>
+
+    <!-- 文本对话 -->
+    <section id="page-chat" class="page active">
+      <div id="chat-model" class="model-bar-wrap"></div>
+      <div class="card chat-card">
+        <div class="chat-toolbar">
+          <input id="chat-system" class="grow" placeholder="系统提示词（可选）">
+          <label class="inline-check"><input type="checkbox" id="chat-thinking"> enable_thinking</label>
+          <button id="chat-clear" class="btn ghost small">清空对话</button>
+        </div>
+        <div id="chat-messages" class="chat-messages">
+          <div class="chat-empty">加载文本模型（本地或远程）后开始对话。</div>
+        </div>
+        <div class="composer">
+          <textarea id="chat-input" rows="3" placeholder="输入消息，Ctrl+Enter 发送"></textarea>
+          <div class="composer-actions">
+            <button id="chat-send" class="btn primary">发送</button>
+            <button id="chat-stop" class="btn danger" hidden>停止</button>
+          </div>
+        </div>
+        <div class="chat-params">
+          <label>max_tokens <input id="chat-max-tokens" type="number" value="512" min="1"></label>
+          <label>temperature <input id="chat-temperature" type="number" value="0.7" step="0.05" min="0"></label>
+          <label>top_p <input id="chat-top-p" type="number" value="0.9" step="0.05" min="0" max="1"></label>
+          <label>top_k <input id="chat-top-k" type="number" value="-1"></label>
+          <label>seed <input id="chat-seed" type="number" placeholder="随机"></label>
+        </div>
+      </div>
+    </section>
+
+    <!-- 语音识别 -->
+    <section id="page-asr" class="page">
+      <div class="segmented" id="asr-task-tabs"></div>
+      <div id="asr-model" class="model-bar-wrap"></div>
+      <div class="card grid-2">
+        <div>
+          <h3>音频输入</h3>
+          <div class="upload-row">
+            <input type="file" id="asr-file" accept=".wav,audio/wav">
+            <button id="asr-record" class="btn">开始录音</button>
+          </div>
+          <div id="asr-file-info" class="muted small">支持 WAV（PCM），其他采样率自动重采样到 16 kHz</div>
+          <audio id="asr-audio" controls hidden></audio>
+          <div class="form-grid">
+            <label id="asr-lang-wrap">语言
+              <select id="asr-language"></select>
+            </label>
+            <label id="asr-max-wrap">最大生成 token
+              <input id="asr-max-new" type="number" placeholder="默认" min="1">
+            </label>
+            <label id="asr-translate-wrap" class="inline-check"><input type="checkbox" id="asr-translate"> 翻译为英文（Whisper）</label>
+            <label id="asr-context-wrap" class="full">上下文提示
+              <input id="asr-context" placeholder="可选，仅 Qwen3-ASR，例如专有名词">
+            </label>
+          </div>
+          <div class="row">
+            <button id="asr-run" class="btn primary">开始识别</button>
+            <span id="asr-status" class="muted small"></span>
+          </div>
+        </div>
+        <div>
+          <h3>识别结果</h3>
+          <pre id="asr-result" class="result-box">等待识别...</pre>
+          <div class="row">
+            <button id="asr-copy" class="btn ghost small">复制文本</button>
+          </div>
+          <div id="asr-meta" class="meta-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 语音合成 -->
+    <section id="page-tts" class="page">
+      <div class="segmented" id="tts-task-tabs"></div>
+      <div id="tts-model" class="model-bar-wrap"></div>
+      <div class="card">
+        <label class="block">合成文本
+          <textarea id="tts-text" rows="4" placeholder="输入要合成的文本..."></textarea>
+        </label>
+        <div class="form-grid">
+          <label>音色
+            <div class="row">
+              <select id="tts-voice" class="grow"></select>
+              <button id="tts-refresh-voices" class="btn ghost small">刷新</button>
+            </div>
+          </label>
+          <label>语速
+            <input id="tts-speed" type="number" step="0.05" min="0.3" max="2.5" value="1.0">
+          </label>
+          <label>seed
+            <input id="tts-seed" type="number" placeholder="随机">
+          </label>
+          <label id="tts-lang-wrap">语种
+            <input id="tts-language" list="tts-lang-list" placeholder="Auto">
+            <datalist id="tts-lang-list"></datalist>
+          </label>
+          <label id="tts-steps-wrap">流匹配步数
+            <input id="tts-steps" type="number" placeholder="默认" min="1">
+          </label>
+          <label id="tts-nonstream-wrap" class="inline-check"><input type="checkbox" id="tts-nonstream"> 非流式对齐模式（Qwen3-TTS）</label>
+        </div>
+        <div class="row">
+          <button id="tts-run" class="btn primary">开始合成</button>
+          <span id="tts-status" class="muted small"></span>
+        </div>
+        <div id="tts-output" class="tts-output hidden">
+          <audio id="tts-audio" controls></audio>
+          <a id="tts-download" class="btn ghost small" download="speech.wav">下载 WAV</a>
+          <span id="tts-meta" class="muted small"></span>
+        </div>
+      </div>
+      <details class="card">
+        <summary>注册音色（本地加载时可用）</summary>
+        <div class="form-grid">
+          <label>音色名称
+            <input id="tts-reg-name" placeholder="如 my_voice">
+          </label>
+          <label>参考音频 WAV
+            <input type="file" id="tts-reg-file" accept=".wav,audio/wav">
+          </label>
+          <label class="full">参考文本
+            <input id="tts-reg-text" placeholder="参考音频对应的文字">
+          </label>
+          <label class="inline-check"><input type="checkbox" id="tts-reg-xvec"> 仅用 x-vector（Qwen3-TTS，可不填参考文本）</label>
+        </div>
+        <div class="row">
+          <button id="tts-reg-btn" class="btn">注册音色</button>
+          <span id="tts-reg-status" class="muted small"></span>
+        </div>
+      </details>
+    </section>
+
+    <!-- OCR -->
+    <section id="page-ocr" class="page">
+      <div id="ocr-model" class="model-bar-wrap"></div>
+      <div class="card grid-2">
+        <div>
+          <h3>图片</h3>
+          <div class="upload-row">
+            <input type="file" id="ocr-file" accept="image/*">
+          </div>
+          <img id="ocr-preview" class="preview hidden" alt="OCR 预览">
+          <div class="form-grid">
+            <label>任务类型
+              <select id="ocr-task">
+                <option value="ocr">文本识别</option>
+                <option value="table">表格识别</option>
+                <option value="formula">公式识别</option>
+                <option value="chart">图表识别</option>
+              </select>
+            </label>
+            <label>最大生成 token
+              <input id="ocr-max" type="number" value="1024" min="1">
+            </label>
+            <label class="full">自定义提示词（可选，覆盖任务类型）
+              <input id="ocr-prompt" placeholder="例如 OCR: / Table Recognition:">
+            </label>
+          </div>
+          <div class="row">
+            <button id="ocr-run" class="btn primary">开始识别</button>
+            <span id="ocr-status" class="muted small"></span>
+          </div>
+        </div>
+        <div>
+          <h3>识别结果</h3>
+          <pre id="ocr-result" class="result-box">等待识别...</pre>
+          <div class="row">
+            <button id="ocr-copy" class="btn ghost small">复制文本</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 图像生成 -->
+    <section id="page-image" class="page">
+      <div id="image-model" class="model-bar-wrap"></div>
+      <div class="card">
+        <label class="block">提示词
+          <textarea id="img-prompt" rows="3" placeholder="描述要生成的画面..."></textarea>
+        </label>
+        <div class="form-grid">
+          <label>尺寸
+            <select id="img-size">
+              <option value="512x512">512 × 512</option>
+              <option value="768x768">768 × 768</option>
+              <option value="1024x1024" selected>1024 × 1024</option>
+              <option value="1536x1024">1536 × 1024</option>
+              <option value="1024x1536">1024 × 1536</option>
+              <option value="custom">自定义 WxH</option>
+            </select>
+          </label>
+          <label id="img-custom-wrap" hidden>自定义尺寸
+            <input id="img-custom" placeholder="1024x1024">
+          </label>
+          <label>数量
+            <select id="img-n">
+              <option value="1" selected>1</option>
+              <option value="2">2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+            </select>
+          </label>
+          <label>seed
+            <input id="img-seed" type="number" placeholder="随机">
+          </label>
+        </div>
+        <div class="row">
+          <button id="img-run" class="btn primary">生成图像</button>
+          <span id="img-status" class="muted small"></span>
+        </div>
+      </div>
+      <div id="img-gallery" class="gallery"></div>
+    </section>
+
+    <!-- VLA -->
+    <section id="page-vla" class="page">
+      <div id="vla-model" class="model-bar-wrap"></div>
+      <div class="card">
+        <div class="form-grid">
+          <label class="full">任务提示词
+            <input id="vla-prompt" value="pick up the object">
+          </label>
+          <label class="full">状态 state（8 个数值，逗号分隔）
+            <input id="vla-state" value="0,0,0,0,0,0,0,0.04">
+          </label>
+          <label>seed
+            <input id="vla-seed" type="number" value="0">
+          </label>
+          <label>main 相机图像
+            <input type="file" id="vla-main" accept="image/*">
+          </label>
+          <label>wrist 相机图像（可选）
+            <input type="file" id="vla-wrist" accept="image/*">
+          </label>
+        </div>
+        <div class="row">
+          <img id="vla-main-preview" class="preview small hidden" alt="main 预览">
+          <img id="vla-wrist-preview" class="preview small hidden" alt="wrist 预览">
+        </div>
+        <div class="row">
+          <button id="vla-run" class="btn primary">推理</button>
+          <span id="vla-status" class="muted small"></span>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row space-between">
+          <h3>动作结果</h3>
+          <div class="row">
+            <button id="vla-copy" class="btn ghost small">复制 JSON</button>
+            <a id="vla-download" class="btn ghost small" download="actions.json">下载 JSON</a>
+          </div>
+        </div>
+        <div id="vla-result" class="muted">等待推理...</div>
+      </div>
+    </section>
+
+    <!-- 模型管理 -->
+    <section id="page-models" class="page">
+      <div class="row space-between">
+        <h3>模型管理</h3>
+        <div class="row">
+          <button id="models-refresh" class="btn ghost small">刷新状态</button>
+          <button id="models-unload-all" class="btn danger small">全部卸载 / 断开</button>
+        </div>
+      </div>
+      <div class="card table-wrap">
+        <table class="models-table">
+          <thead>
+            <tr>
+              <th>模型</th>
+              <th>状态</th>
+              <th>详情</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="models-tbody"></tbody>
+        </table>
+      </div>
+      <div class="card muted small">
+        <p>每个模型支持两种使用方式：</p>
+        <ul>
+          <li><b>本地加载</b>：在 GUI 进程内直接加载 checkpoint，在对应页面的“配置 / 加载”面板中设置模型路径、设备、精度和 W8A8 量化。</li>
+          <li><b>远程服务</b>：填写已启动的 tinyinfer HTTP 服务地址（如 <code>http://127.0.0.1:8000</code>），GUI 将请求转发给该服务。</li>
+        </ul>
+        <p>显存有限时，加载新模型可勾选“加载前卸载其他本地模型”，避免多模型同时占用显存。</p>
+      </div>
+    </section>
+  </main>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -12,6 +12,7 @@
 - **中文语音识别**：kaldi fbank / LFR / CMVN 前端 + 非自回归 CIF 解码（单次前向，无自回归循环），长音频按静音切分，OpenAI 兼容 `/v1/audio/transcriptions`
 - **Qwen3-ASR 多语言语音识别**：24 层音频编码器（100 帧分块、8× 下采样、104 帧窗口注意力）+ 28 层 Qwen3 文本解码器（q/k norm、GQA、RoPE），支持 31 种语言自动 / 强制识别与上下文提示，OpenAI 兼容 `/v1/audio/transcriptions`
 - **语音合成**：零样本声音克隆（参考音频 + 参考文本），支持非自回归流匹配、自回归语音 token + 声码器与 Qwen3-TTS（talker + 5 层 code predictor + ECAPA-TDNN 说话人编码器 + 12 Hz speech tokenizer 解码器，支持 ICL 与 x-vector-only 克隆），OpenAI 兼容 `/v1/audio/speech`（wav / pcm）
+- **Web GUI**：`gui/` 提供本地 Web 工作台（FastAPI + 原生前端，浏览器打开即用），覆盖文本对话、语音识别（Qwen3-ASR / Whisper / Paraformer）、语音合成（Qwen3-TTS / F5-TTS / CosyVoice2）、OCR、图像生成与 pi0.5 VLA；每个模型支持进程内本地加载（模型路径 / 设备 / 精度 / W8A8 / 加载前卸载其他本地模型）或连接已有 tinyinfer HTTP 服务，支持浏览器录音、试听与下载
 - **OCR 识别**：视觉编码器 + 多模态位置编码 + 增量 KV cache 贪心解码，支持文本 / 表格 / 公式 / 图表提示，`/v1/ocr` 接口
 - **图像生成**：文本塔编码提示词 + flow matching DiT（8 步 Euler、文本前缀 KV cache）+ 单帧 VAE 解码，阶段换入/换出使 W8A8 checkpoint 可在 12 GiB 显存运行，OpenAI 兼容 `/v1/images/generations`（b64_json / png）
 - **TP / PP 接口**：`ParallelContext`、`CommBackend`（gloo）、分片线性层 / 词表层、`PPProxyTensors`（默认 `tp=pp=1`）
@@ -48,7 +49,7 @@
 
 ## 环境与安装
 
-Python ≥ 3.10、PyTorch、CUDA（tinyops 首次调用会编译 CUDA 扩展，需要 nvcc + MSVC）；依赖 `torch`、`safetensors`、`transformers`、`fastapi`、`uvicorn`、`numpy`、`python-multipart`。中文 TTS 前端（F5-TTS 拼音化）另需 `pypinyin`（建议 0.54.x），可选 `jieba` / `rjieba` 分词。
+Python ≥ 3.10、PyTorch、CUDA（tinyops 首次调用会编译 CUDA 扩展，需要 nvcc + MSVC）；依赖 `torch`、`safetensors`、`transformers`、`fastapi`、`uvicorn`、`numpy`、`python-multipart`、`httpx`（Web GUI 远程代理）。中文 TTS 前端（F5-TTS 拼音化）另需 `pypinyin`（建议 0.54.x），可选 `jieba` / `rjieba` 分词。
 
 ```bash
 pip install git+https://github.com/yunfei-liu-coding/tinyops.git   # tinyops（不发布到 PyPI，从 GitHub 安装）
@@ -361,13 +362,26 @@ image.save("out.png")  # RGBA PIL Image
 
 `size` 为 `WxH`（宽高均为 32 的倍数，`auto` → 1024×1024），`n` 为 1–4（`response_format=png` 时仅 `n=1`），输出 RGBA PNG；`seed` 为扩展字段（同 seed 同图，`n` 张图依次使用 `seed + i`）。默认阶段换入/换出（文本塔与 DiT 常驻 CPU 内存、按阶段搬上 GPU，VAE 常驻显存，12 GiB 卡峰值 8.1 GiB），`--no-offload` 让三者常驻显存，`--no-kv-cache` 关闭文本前缀 KV cache。仅支持文生图（默认 8 步 sigma 表），不支持图像编辑 / 参考图输入；12 GiB 卡建议不超过 1536×1024（2048×2048 在 16 GiB 卡峰值 11.2 GiB，12 GiB 卡会因显存溢出导致 VAE 解码极慢）。
 
+## Web GUI
+
+`gui/` 是一个本地 Web 工作台（FastAPI + 原生 HTML/JS，无额外前端构建），在仓库根目录运行：
+
+```bash
+python gui/app.py --port 8790
+# 浏览器打开 http://127.0.0.1:8790
+```
+
+- **页面**：文本对话（OpenAI chat，SSE 流式与参数调节）、语音识别（Qwen3-ASR / Whisper / Paraformer，支持上传 WAV 或浏览器录音、语言 / 翻译 / 上下文提示）、语音合成（Qwen3-TTS / F5-TTS / CosyVoice2，试听与下载 WAV、注册参考音色）、OCR 识别（文本 / 表格 / 公式 / 图表 / 自定义提示）、图像生成（尺寸 / 数量 / seed）、VLA 策略（pi0.5 状态 + 相机图像 → 动作）、模型管理（状态总览与一键卸载）。
+- **两种使用方式**：每个模型可在页面顶部「配置 / 加载」中选择 **本地加载**（在 GUI 进程内加载 checkpoint，可配置模型路径、设备、dtype、W8A8 量化与高级参数，默认勾选“加载前卸载其他本地模型”以适配 12–16 GiB 显存）或 **远程服务**（填写已启动的 `examples/run_*_server.py` 地址，由 GUI 转发请求并检测 `/health`）。模型配置保存在浏览器 localStorage。
+- **目录**：`gui/app.py`（FastAPI 路由与静态资源）、`gui/backend.py`（任务注册、本地加载器、远程代理与推理封装）、`gui/static/`（`index.html` / `style.css` / `app.js`）。
+
 ## 测试
 
 ```bash
 pytest tests -q
 ```
 
-覆盖权重加载、与 HF / FunASR / 官方实现 / ONNX / diffusers 的 logits / token / 波形 / 像素对照、调度与 paged KV、HTTP 端到端、TP/PP、W8A8、CUDA Graph、pi0.5、Whisper、Paraformer、Qwen3-ASR、TTS（F5-TTS / CosyVoice2 / Qwen3-TTS）、OCR、图像生成与 MoE / 线性注意力文本模型（`test_weights / test_forward / test_scheduler / test_server / test_parallel / test_quantization / test_cuda_graph / test_pi05 / test_whisper / test_paraformer / test_qwen3_asr / test_f5_tts / test_cosyvoice2 / test_qwen3_tts / test_ocr / test_qwen_image / test_qwen4`）；缺少真实 checkpoint 的测试自动 `pytest.skip`。
+覆盖权重加载、与 HF / FunASR / 官方实现 / ONNX / diffusers 的 logits / token / 波形 / 像素对照、调度与 paged KV、HTTP 端到端、Web GUI 路由 / 本地加载与远程代理、TP/PP、W8A8、CUDA Graph、pi0.5、Whisper、Paraformer、Qwen3-ASR、TTS（F5-TTS / CosyVoice2 / Qwen3-TTS）、OCR、图像生成与 MoE / 线性注意力文本模型（`test_weights / test_forward / test_scheduler / test_server / test_gui / test_parallel / test_quantization / test_cuda_graph / test_pi05 / test_whisper / test_paraformer / test_qwen3_asr / test_f5_tts / test_cosyvoice2 / test_qwen3_tts / test_ocr / test_qwen_image / test_qwen4`）；缺少真实 checkpoint 的测试自动 `pytest.skip`。
 
 ## 实测数据（RTX 3080 Ti 12GB）
 
@@ -428,6 +442,7 @@ tinyinfer/
 │   ├── server/       # engine.py / tokenizer.py / http.py / pi05_http.py / whisper_http.py / asr_http.py / tts_http.py / ocr_http.py / image_http.py
 │   └── utils/        # weights.py
 ├── examples/         # run_server.py / run_qwen4.py / run_pi05_server.py / run_whisper_server.py / run_paraformer_server.py / run_qwen3_asr_server.py / run_tts_server.py / run_ocr_server.py / run_image_server.py
+├── gui/              # app.py / backend.py / static/（index.html / style.css / app.js）
 ├── tools/            # convert_pi05_checkpoint.py / convert_paraformer_checkpoint.py / convert_f5tts_checkpoint.py / convert_cosyvoice2_checkpoint.py / convert_qwen_image_checkpoint.py / gen_pi05_reference.py
 ├── tests/
 └── docs/plan.md      # 设计、里程碑 M0–M13、数值与实测记录
