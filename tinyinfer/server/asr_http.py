@@ -1,7 +1,10 @@
-"""HTTP server for Paraformer transcription (OpenAI-compatible ``/v1/audio/transcriptions``).
+"""HTTP server for ASR transcription (OpenAI-compatible ``/v1/audio/transcriptions``).
 
 Request: ``multipart/form-data`` with ``file`` (WAV PCM audio), optional
 ``model`` and ``response_format`` (``json`` / ``text`` / ``verbose_json``).
+Works with any transcriber exposing ``model_name`` and
+``transcribe(audio, sample_rate=...) -> {"text", "language", "task", "duration", ...}``
+(Paraformer, Whisper, Qwen3-ASR).
 """
 from __future__ import annotations
 
@@ -11,14 +14,13 @@ from typing import Any
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse
 
-from ..audio.paraformer_transcriber import ParaformerTranscriber
 from .whisper_http import decode_wav_bytes
 
 RESPONSE_FORMATS = ("json", "text", "verbose_json")
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 
 
-def create_asr_app(transcriber: ParaformerTranscriber) -> FastAPI:
+def create_asr_app(transcriber: Any) -> FastAPI:
     """Build the FastAPI app serving ``transcriber``.
 
     The transcriber lives on ``app.state`` (not in endpoint closures) so that a
@@ -67,7 +69,7 @@ def create_asr_app(transcriber: ParaformerTranscriber) -> FastAPI:
             audio, sample_rate = decode_wav_bytes(raw)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        transcriber: ParaformerTranscriber = request.app.state.transcriber
+        transcriber = request.app.state.transcriber
         try:
             with request.app.state.lock:
                 result = transcriber.transcribe(audio, sample_rate=sample_rate)

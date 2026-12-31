@@ -10,7 +10,8 @@
 - **VLA 策略服务**：权重转换、图像/状态/提示词预处理、流式 RNG、RUABench 协议（`/metadata`、`/infer`、`/reset`）
 - **语音转写**：增量 KV cache 贪心解码、语言自动检测、转写 / 翻译，OpenAI 兼容 `/v1/audio/transcriptions`（json / text / verbose_json）
 - **中文语音识别**：kaldi fbank / LFR / CMVN 前端 + 非自回归 CIF 解码（单次前向，无自回归循环），长音频按静音切分，OpenAI 兼容 `/v1/audio/transcriptions`
-- **语音合成**：零样本声音克隆（参考音频 + 参考文本），支持非自回归流匹配与自回归语音 token + 声码器两条技术路线，OpenAI 兼容 `/v1/audio/speech`（wav / pcm）
+- **Qwen3-ASR 多语言语音识别**：24 层音频编码器（100 帧分块、8× 下采样、104 帧窗口注意力）+ 28 层 Qwen3 文本解码器（q/k norm、GQA、RoPE），支持 31 种语言自动 / 强制识别与上下文提示，OpenAI 兼容 `/v1/audio/transcriptions`
+- **语音合成**：零样本声音克隆（参考音频 + 参考文本），支持非自回归流匹配、自回归语音 token + 声码器与 Qwen3-TTS（talker + 5 层 code predictor + ECAPA-TDNN 说话人编码器 + 12 Hz speech tokenizer 解码器，支持 ICL 与 x-vector-only 克隆），OpenAI 兼容 `/v1/audio/speech`（wav / pcm）
 - **OCR 识别**：视觉编码器 + 多模态位置编码 + 增量 KV cache 贪心解码，支持文本 / 表格 / 公式 / 图表提示，`/v1/ocr` 接口
 - **图像生成**：文本塔编码提示词 + flow matching DiT（8 步 Euler、文本前缀 KV cache）+ 单帧 VAE 解码，阶段换入/换出使 W8A8 checkpoint 可在 12 GiB 显存运行，OpenAI 兼容 `/v1/images/generations`（b64_json / png）
 - **TP / PP 接口**：`ParallelContext`、`CommBackend`（gloo）、分片线性层 / 词表层、`PPProxyTensors`（默认 `tp=pp=1`）
@@ -35,11 +36,15 @@
 | F5-TTS Base | W8A8 int8 | 5.4× 实时（9.1 s 音频 1.69 s，RTF 0.19） |
 | CosyVoice2-0.5B | bf16 | 3.6× 实时（10.2 s 音频 2.82 s，RTF 0.28） |
 | CosyVoice2-0.5B | W8A8 int8 | 2.9× 实时（8.2 s 音频 2.78 s，RTF 0.34） |
+| Qwen3-ASR-1.7B | bf16 | 15.8× 实时（6.76 s 中文 0.43 s） |
+| Qwen3-ASR-1.7B | W8A8 int8 | 14.1× 实时（6.76 s 中文 0.48 s） |
+| Qwen3-TTS-12Hz-1.7B-Base | bf16 | 1.1× 实时（3.5 s 中文 3.17 s，RTF 0.90） |
+| Qwen3-TTS-12Hz-1.7B-Base | W8A8 int8 | 0.89× 实时（4.0 s 中文 4.50 s，RTF 1.13） |
 | PaddleOCR-VL | bf16 | 0.28 s/张（640×200 小图 34 token） |
 | PaddleOCR-VL | W8A8 int8 | 0.35 s/张（现场量化） |
 | Qwen-Image-2.1-Turbo | W8A8 int8 | 1024×1024 15.0 s/张（8 步，峰值 8.1 GiB） |
 
-> FPS 口径：文本为 decode tokens/s，VLA 为每秒推理次数，Whisper / Paraformer 为音频秒/推理秒（实时倍率），TTS 为端到端合成的音频秒/推理秒（含前端、采样与声码器），OCR 为单张图片端到端识别耗时，图像生成为单张 1024×1024 端到端耗时（含文本编码、8 步去噪与 VAE 解码）；RTX 3080 Ti 12GB 实测（pi0.5 为 5070 Ti 16GB；Qwen4 双卡为 3080 Ti 12GB + 5070 Ti 16GB 按层切分；Qwen4 单卡两条 MoE 路径均为 5070 Ti 16GB，宿主内存约 16.4 GB）。Qwen-Image 只提供 W8A8 转换（bf16 权重约 30 GiB，12 / 16 GiB 显卡放不下）。
+> FPS 口径：文本为 decode tokens/s，VLA 为每秒推理次数，Whisper / Paraformer / Qwen3-ASR 为音频秒/推理秒（实时倍率），TTS 为端到端合成的音频秒/推理秒（含前端、采样与声码器），OCR 为单张图片端到端识别耗时，图像生成为单张 1024×1024 端到端耗时（含文本编码、8 步去噪与 VAE 解码）；RTX 3080 Ti 12GB 实测（pi0.5 为 5070 Ti 16GB；Qwen4 双卡为 3080 Ti 12GB + 5070 Ti 16GB 按层切分；Qwen4 单卡两条 MoE 路径均为 5070 Ti 16GB，宿主内存约 16.4 GB）。Qwen-Image 只提供 W8A8 转换（bf16 权重约 30 GiB，12 / 16 GiB 显卡放不下）。
 
 ## 环境与安装
 
@@ -203,9 +208,37 @@ print(transcriber.transcribe_bytes(open("speech.wav", "rb").read()))  # {"text",
 
 仅支持 WAV（PCM）输入（自动重采样到 16 kHz）；非自回归模型单次前向出整句文本，超过 20 s 的音频按低能量点切分后逐段识别再拼接（不输出时间戳 / 热词）。
 
+### Qwen3-ASR 多语言语音识别服务
+
+下载 ModelScope `Qwen/Qwen3-ASR-1.7B`（`model-00001-of-00002.safetensors` + `model-00002-of-00002.safetensors` 约 4.2 GB + 配置 / tokenizer 文件，无需转换）：
+
+```python
+from modelscope import snapshot_download
+snapshot_download("Qwen/Qwen3-ASR-1.7B", local_dir=r"D:\models\Qwen3-ASR-1.7B")
+```
+
+```bash
+python examples/run_qwen3_asr_server.py --model-path D:/models/Qwen3-ASR-1.7B --port 8785
+
+curl http://127.0.0.1:8785/v1/audio/transcriptions \
+  -F file=@speech.wav -F response_format=json
+```
+
+Python API：
+
+```python
+from tinyinfer.audio.qwen3_asr_transcriber import Qwen3ASRTranscriber
+
+transcriber = Qwen3ASRTranscriber(r"D:\models\Qwen3-ASR-1.7B", device="cuda:0")
+print(transcriber.transcribe(audio, sample_rate=rate))  # {"text", "language", "task", "duration", "tokens"}
+print(transcriber.transcribe(audio, sample_rate=rate, language="Chinese", context="专有名词提示"))
+```
+
+仅支持 WAV（PCM）输入（自动重采样到 16 kHz）；`language` 可填 31 种受支持语言的全名（如 `Chinese` / `English`）或 ISO 代码（如 `zh` / `en`），留空为自动识别；`context` 为可选的 system 上下文提示。超过 20 分钟的音频按静音切分后逐段识别再拼接；`--quantization w8a8` 可现场量化（权重 3.80 → 2.49 GiB）。
+
 ### TTS 语音合成服务
 
-两个后端共用同一套 OpenAI 兼容接口（`/v1/audio/speech`、`/v1/audio/voices`、`/v1/models`、`/health`），输出 24 kHz 单声道音频（`response_format` 支持 `wav` / `pcm`）。
+三个后端共用同一套 OpenAI 兼容接口（`/v1/audio/speech`、`/v1/audio/voices`、`/v1/models`、`/health`），输出 24 kHz 单声道音频（`response_format` 支持 `wav` / `pcm`）。
 
 **F5-TTS**（非自回归流匹配 + Vocos 声码器）：下载 HF `SWivid/F5-TTS` 的 `F5TTS_v1_Base/model_1250000.safetensors` 与 `vocab.txt`、以及 `charactr/vocos-mel-24khz` 的 `config.yaml` + `pytorch_model.bin`，转换为 tinyinfer 格式：
 
@@ -223,12 +256,21 @@ python tools/convert_cosyvoice2_checkpoint.py \
   --model-dir D:/models/CosyVoice2-0.5B --output D:/models/CosyVoice2-tinyinfer
 ```
 
-启动服务（`--backend f5|cosyvoice2`，默认端口 8784；`--quantization w8a8` 可现场量化）：
+**Qwen3-TTS-12Hz-1.7B-Base**（28 层 Qwen3 talker + 5 层 code predictor + ECAPA-TDNN 说话人编码器 + 12 Hz speech tokenizer 解码器）：下载 ModelScope `Qwen/Qwen3-TTS-12Hz-1.7B-Base`（`model.safetensors` + `speech_tokenizer/` 约 4.6 GB，无需转换）：
+
+```python
+from modelscope import snapshot_download
+snapshot_download("Qwen/Qwen3-TTS-12Hz-1.7B-Base", local_dir=r"D:\models\Qwen3-TTS-12Hz-1.7B-Base")
+```
+
+启动服务（`--backend f5|cosyvoice2|qwen3_tts`，默认端口 8784；`--quantization w8a8` 可现场量化）：
 
 ```bash
 python examples/run_tts_server.py --backend f5 --model-path D:/models/F5-TTS-tinyinfer \
   --ref-audio ref.wav --ref-text "参考音频对应的文字。" --port 8784
 python examples/run_tts_server.py --backend cosyvoice2 --model-path D:/models/CosyVoice2-tinyinfer \
+  --ref-audio ref.wav --ref-text "参考音频对应的文字。" --port 8784
+python examples/run_tts_server.py --backend qwen3_tts --model-path D:/models/Qwen3-TTS-12Hz-1.7B-Base \
   --ref-audio ref.wav --ref-text "参考音频对应的文字。" --port 8784
 
 curl http://127.0.0.1:8784/v1/audio/speech -H "Content-Type: application/json" \
@@ -236,11 +278,12 @@ curl http://127.0.0.1:8784/v1/audio/speech -H "Content-Type: application/json" \
   -o out.wav
 ```
 
-Python API（两个合成器接口一致，支持 `register_voice` 注册多个参考音色、`speed` 语速、`seed` 复现）：
+Python API（合成器接口一致，支持 `register_voice` 注册多个参考音色、`speed` 语速、`seed` 复现）：
 
 ```python
 from tinyinfer.audio.f5tts_synthesizer import F5TTSSynthesizer
 from tinyinfer.audio.cosyvoice2_synthesizer import CosyVoice2Synthesizer
+from tinyinfer.audio.qwen3_tts_synthesizer import Qwen3TTSSynthesizer
 
 synth = CosyVoice2Synthesizer(
     r"D:\models\CosyVoice2-tinyinfer", device="cuda:0",
@@ -248,9 +291,17 @@ synth = CosyVoice2Synthesizer(
 )
 audio, rate = synth.synthesize("你好，欢迎使用语音合成系统。", voice="default", speed=1.0, seed=0)
 # 或 F5TTSSynthesizer(r"D:\models\F5-TTS-tinyinfer", device="cuda:0", ref_audio=..., ref_text=...)
+
+qwen_tts = Qwen3TTSSynthesizer(
+    r"D:\models\Qwen3-TTS-12Hz-1.7B-Base", device="cuda:0",
+    ref_audio=r"D:\models\ref.wav", ref_text="参考音频对应的文字。",
+)
+audio, rate = qwen_tts.synthesize("你好，欢迎使用语音合成系统。", voice="default", seed=0)
+# 不给 ref_text（或 ref_text=None）时使用 x-vector-only 克隆；language="Chinese" 指定语种（默认 Auto）；
+# register_voice(name, wav, ref_text=None) 可注册 x-vector-only 音色；non_streaming_mode=True 对齐文本与参考 codec。
 ```
 
-参考音频不超过 30 s，建议 3–10 s 的清晰单人语音；长文本自动按句切分后逐段合成（F5-TTS 段间交叉淡入淡出，CosyVoice2 直接拼接）。CosyVoice2 的 `response_format=pcm` 返回 24 kHz 16-bit 小端单声道裸流。`GET /v1/audio/voices` 列出已注册音色。
+参考音频不超过 30 s，建议 3–10 s 的清晰单人语音；长文本自动按句切分后逐段合成（F5-TTS 段间交叉淡入淡出，CosyVoice2 直接拼接；Qwen3-TTS 单次生成直到 EOS）。CosyVoice2 / Qwen3-TTS 的 `response_format=pcm` 返回 24 kHz 16-bit 小端单声道裸流。`GET /v1/audio/voices` 列出已注册音色。
 
 ### PaddleOCR-VL OCR 服务
 
@@ -316,7 +367,7 @@ image.save("out.png")  # RGBA PIL Image
 pytest tests -q
 ```
 
-覆盖权重加载、与 HF / FunASR / 官方实现 / ONNX / diffusers 的 logits / token / 波形 / 像素对照、调度与 paged KV、HTTP 端到端、TP/PP、W8A8、CUDA Graph、pi0.5、Whisper、Paraformer、TTS、OCR、图像生成与 MoE / 线性注意力文本模型（`test_weights / test_forward / test_scheduler / test_server / test_parallel / test_quantization / test_cuda_graph / test_pi05 / test_whisper / test_paraformer / test_f5_tts / test_cosyvoice2 / test_ocr / test_qwen_image / test_qwen4`）；缺少真实 checkpoint 的测试自动 `pytest.skip`。
+覆盖权重加载、与 HF / FunASR / 官方实现 / ONNX / diffusers 的 logits / token / 波形 / 像素对照、调度与 paged KV、HTTP 端到端、TP/PP、W8A8、CUDA Graph、pi0.5、Whisper、Paraformer、Qwen3-ASR、TTS（F5-TTS / CosyVoice2 / Qwen3-TTS）、OCR、图像生成与 MoE / 线性注意力文本模型（`test_weights / test_forward / test_scheduler / test_server / test_parallel / test_quantization / test_cuda_graph / test_pi05 / test_whisper / test_paraformer / test_qwen3_asr / test_f5_tts / test_cosyvoice2 / test_qwen3_tts / test_ocr / test_qwen_image / test_qwen4`）；缺少真实 checkpoint 的测试自动 `pytest.skip`。
 
 ## 实测数据（RTX 3080 Ti 12GB）
 
@@ -335,6 +386,10 @@ pytest tests -q
 | F5-TTS Base | 9.1 s 中文合成（32 步流匹配 + Vocos） | 1.88 s（4.8× 实时） | 1.69 s（5.4× 实时） |
 | CosyVoice2-0.5B | 权重显存 / 加载 | 1.90 GiB / 7.6 s | 1.53 GiB / 8.9 s |
 | CosyVoice2-0.5B | 10.2 s 中文合成（LLM + flow + HiFT） | 2.82 s（3.6× 实时） | 2.78 s（RTF 0.34） |
+| Qwen3-ASR-1.7B | 权重显存 / 加载 | 3.80 GiB / 6.4 s | 2.49 GiB / 2.3 s |
+| Qwen3-ASR-1.7B | 6.76 s 中文识别（含 mel 前端与 15 token 解码） | 0.43 s（15.8× 实时） | 0.48 s（14.1× 实时） |
+| Qwen3-TTS-12Hz-1.7B-Base | 权重显存 / 加载（含 speech tokenizer 与 Mimi 编码器） | 3.95 GiB / 4.9 s | 2.52 GiB / 3.1 s |
+| Qwen3-TTS-12Hz-1.7B-Base | 3.5 s 中文合成（ICL 克隆，含 16 codebook 采样与 12 Hz 解码） | 3.17 s（1.1× 实时，RTF 0.90） | 4.50 s（0.89× 实时，RTF 1.13） |
 | Qwen-Image-2.1-Turbo | 权重显存 / 加载 | —（bf16 约 30 GiB） | 0.47 GiB 常驻 / 峰值 8.11 GiB / 5.1 s |
 | Qwen-Image-2.1-Turbo | 512×512 8 步生成（含文本编码） | — | 10.8 s（编码 5.2 / 去噪 5.5 / 解码 0.12） |
 | Qwen-Image-2.1-Turbo | 1024×1024 8 步生成 | — | 15.0 s（编码 5.3 / 去噪 9.2 / 解码 0.47） |
@@ -349,6 +404,8 @@ pytest tests -q
 - Paraformer-large 与 FunASR 参考实现对照：encoder 最大误差 4.7e-7、CIF alphas 1.5e-9、acoustic embeddings 1.8e-7、decoder log_softmax 最大误差 1.5e-4（余弦 > 0.9999），token 完全一致（"欢迎大家来体验达摩院推出的语音识别模型"），详见 [docs/plan.md](docs/plan.md) 17 节；
 - F5-TTS 与官方实现对照：DiT 前向最大误差 1.1e-5、CFG 9.5e-6、采样 3.5e-4（余弦 1.0）；端到端波形与官方 CFM + Vocos 最大误差 4.2e-3（余弦 1.0，采样点数一致），中文合成结果经 Paraformer 识别为 "欢迎使用语音合成系统今天天气很好"，详见 [docs/plan.md](docs/plan.md) 18 节；
 - CosyVoice2 与官方实现 / ONNX 对照：SpeechTokenizerV2 token 919/919 完全一致、CAM++ 说话人向量余弦 0.999999、flow encoder 最大误差 1.4e-6、decoder 与官方 ONNX 最大误差 4.5e-5（CPU fp32）、CFM 与官方求解循环逐位一致、HiFT 波形最大误差 2.4e-3（余弦 0.999999）、Qwen2.5-0.5B 隐藏态与 transformers 最大误差 1.3e-5 且同 seed 生成 320 token 完全一致；端到端中文输出经 Paraformer 识别为 "你好欢迎使用语音合成系统今天的天气非常好"，详见 [docs/plan.md](docs/plan.md) 18 节；
+- Qwen3-ASR-1.7B 与官方 `qwen_asr` 实现对照：音频编码器输出最大差 8e-3（bf16）、文本 logits 平均差约 0.1（bf16 舍入量级），中文参考音频贪心 token 15/15 完全一致（"对，这就是我万人敬仰的太乙真人。"），W8A8 输出文本仅 1 字差异；
+- Qwen3-TTS-12Hz-1.7B-Base 与官方 `qwen_tts` 实现对照：ECAPA-TDNN 说话人编码器与 24 kHz mel 前端最大误差 0.0、talker 提示词嵌入最大差 2.4e-4（bf16）、12 Hz speech tokenizer 解码器 fp32 最大误差约 2e-5（chunked 解码一致）；端到端中文合成经 Qwen3-ASR 回读与输入完全一致（"你好，欢迎使用语音合成系统。"），ICL / x-vector-only / 指定语种 / 非流式 / 倍速模式均通过，W8A8 回读一致；
 - PaddleOCR-VL 与 HF 参考实现 last-position logits 余弦 0.9997、贪心 20/20 token 一致，W8A8 输出文本与 bf16 一致，详见 [docs/plan.md](docs/plan.md) 16 节；
 - Qwen-Image-2.1-Turbo（W8A8）与官方 diffusers 管线（bf16）对照：256×256 同 seed 8 步采样初始 latents 完全一致，逐步速度场余弦 0.9992 → 0.9963，最终图像像素余弦 0.998（平均绝对差 4.4/255）；DiT 2 层 fp32 切片逐元素误差 < 2e-4、32 层 bf16 余弦 0.99945，文本塔 bf16 与 diffusers 嵌入余弦 0.9994（W8A8 0.925），VAE 解码 fp32 最大误差 4.1e-6，详见 [docs/plan.md](docs/plan.md) 19 节。
 - Qwen4-35B-A3B（W4A8）tiny fp32 模型与 transformers `Qwen4ExpForCausalLM` 对照：prefill logits 最大误差 < 2e-3、余弦 > 0.9999，cached decode 逐 token 一致；量化格式（dense int8 / embed 打包 / int4 专家重打包）与官方 bf16 checkpoint 逐元素核对；真实 msModelSlim W4A8 checkpoint（14 shard，加载 17.4 s）在 3080 Ti 12GB + 5070 Ti 16GB 双卡按层切分（16 / 24 层）可运行；开启 `--dense-quantized` 后稳态 decode ~136 tok/s（7.1 ms/tok 中位数，显存 allocated 7.73 / 10.63 GiB），checkpoint smoke 测试（"The capital of France is" → " Paris"）通过，详见 [docs/qwen4-35b-a3b/README.md](docs/qwen4-35b-a3b/README.md)。
@@ -358,19 +415,19 @@ pytest tests -q
 ```
 tinyinfer/
 ├── tinyinfer/
-│   ├── models/       # qwen3_5.py / qwen4.py / pi05.py / whisper.py / paraformer.py / f5_tts.py / vocos.py / qwen2.py / s3tokenizer.py / campplus.py / cosyvoice2_flow.py / hift.py / paddleocr_vl.py / qwen3_vl.py / qwen_image21.py / qwen_image_vae.py / registry.py
+│   ├── models/       # qwen3_5.py / qwen4.py / qwen3.py / qwen3_asr.py / qwen3_tts.py / qwen3_tts_tokenizer.py / pi05.py / whisper.py / paraformer.py / f5_tts.py / vocos.py / qwen2.py / s3tokenizer.py / campplus.py / cosyvoice2_flow.py / hift.py / paddleocr_vl.py / qwen3_vl.py / qwen_image21.py / qwen_image_vae.py / registry.py
 │   ├── layers/       # linear.py（含 W8A8）/ attention.py / linear_attn.py / norm.py / rotary.py
 │   ├── cache/        # kv_pool.py / gdn_state_pool.py / scheduler.py
 │   ├── executor/     # forward_batch.py / model_runner.py
 │   ├── parallel/     # context.py / comm.py / pp.py
 │   ├── sampling/     # sampler.py
 │   ├── vla/          # pi05_policy.py
-│   ├── audio/        # whisper_transcriber.py / fbank.py / paraformer_transcriber.py / f5tts_synthesizer.py / cosyvoice2_synthesizer.py
+│   ├── audio/        # whisper_transcriber.py / fbank.py / paraformer_transcriber.py / qwen3_asr_transcriber.py / f5tts_synthesizer.py / cosyvoice2_synthesizer.py / qwen3_tts_synthesizer.py
 │   ├── ocr/          # paddleocr_vl.py
 │   ├── image/        # qwen_image_synthesizer.py
 │   ├── server/       # engine.py / tokenizer.py / http.py / pi05_http.py / whisper_http.py / asr_http.py / tts_http.py / ocr_http.py / image_http.py
 │   └── utils/        # weights.py
-├── examples/         # run_server.py / run_qwen4.py / run_pi05_server.py / run_whisper_server.py / run_paraformer_server.py / run_tts_server.py / run_ocr_server.py / run_image_server.py
+├── examples/         # run_server.py / run_qwen4.py / run_pi05_server.py / run_whisper_server.py / run_paraformer_server.py / run_qwen3_asr_server.py / run_tts_server.py / run_ocr_server.py / run_image_server.py
 ├── tools/            # convert_pi05_checkpoint.py / convert_paraformer_checkpoint.py / convert_f5tts_checkpoint.py / convert_cosyvoice2_checkpoint.py / convert_qwen_image_checkpoint.py / gen_pi05_reference.py
 ├── tests/
 └── docs/plan.md      # 设计、里程碑 M0–M13、数值与实测记录
@@ -395,7 +452,8 @@ tinyinfer/
 - [CosyVoice](https://github.com/FunAudioLLM/CosyVoice)、[3D-Speaker](https://github.com/modelscope/3D-Speaker)：CosyVoice2 LLM / flow / HiFT 声码器、SpeechTokenizerV2（s3tokenizer）与 CAM++ 说话人编码器参考实现（并与 onnxruntime 导出对照）
 - [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)：PaddleOCR-VL 模型（checkpoint 自带 `modeling_paddleocr_vl.py`）与图像预处理参考
 - [Whisper](https://github.com/openai/whisper)：Whisper-large-v3 模型与转写流程参考（经 transformers 对照）
-- [ModelScope](https://github.com/modelscope/modelscope)：预量化 / 公开 checkpoint 来源（如 `Eco-Tech/Qwen4-35B-A3B-w4a8`、`iic/CosyVoice2-0.5B`、`AI-ModelScope/whisper-large-v3`、`PaddlePaddle/PaddleOCR-VL`），Qwen4 权重为 msModelSlim W4A8 格式
+- [Qwen3-ASR / Qwen3-TTS](https://github.com/QwenLM/Qwen3-ASR-TTS)（`qwen-asr` / `qwen-tts` 官方包）：Qwen3-ASR 音频编码器与 prompt / 解码流程、Qwen3-TTS talker / code predictor / ECAPA-TDNN 说话人编码器 / 12 Hz speech tokenizer 解码器与声音克隆管线参考实现；Mimi 语音 tokenizer 编码器复用 transformers `MimiModel`
+- [ModelScope](https://github.com/modelscope/modelscope)：预量化 / 公开 checkpoint 来源（如 `Eco-Tech/Qwen4-35B-A3B-w4a8`、`iic/CosyVoice2-0.5B`、`AI-ModelScope/whisper-large-v3`、`PaddlePaddle/PaddleOCR-VL`、`Qwen/Qwen3-ASR-1.7B`、`Qwen/Qwen3-TTS-12Hz-1.7B-Base`），Qwen4 权重为 msModelSlim W4A8 格式
 - [PyTorch](https://github.com/pytorch/pytorch)：自定义算子扩展（`TORCH_LIBRARY`）与 CUDA Graph 基础设施
 
 ## 文档与 License
