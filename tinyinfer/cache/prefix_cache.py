@@ -3,13 +3,15 @@
 Full-attention KV blocks are content-addressed by a chain hash over token blocks
 (``hash(parent_hash, block_tokens)``) and managed by :class:`KVCachePool`.
 Linear-attention (GDN) recurrent / conv states cannot be reconstructed from the
-KV cache, so they are snapshotted at coarse ``state_interval`` token boundaries
-(quantized int8 for the recurrent state, native dtype for the small conv state)
-and restored into the request's active GDN slot on a prefix hit.
+KV cache, so they are snapshotted at ``state_interval`` token boundaries and at
+the tail block boundary of each prompt (configurable dtype: int8-quantized or
+raw bfloat16/float32 for the recurrent state, native dtype for the small conv
+state) and restored into the request's active GDN slot on a prefix hit.
 """
 from __future__ import annotations
 
 import hashlib
+import struct
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -19,12 +21,29 @@ import torch
 from .gdn_state_pool import GDNStatePool
 from .kv_pool import KVCachePool
 
+_STATE_DTYPES = {
+    "int8": torch.int8,
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float32": torch.float32,
+    "fp32": torch.float32,
+}
+
+
+def _resolve_state_dtype(name: str) -> torch.dtype:
+    try:
+        return _STATE_DTYPES[name.lower()]
+    except KeyError:
+        raise ValueError(
+            f"unsupported prefix_cache_state_dtype {name!r}; "
+            f"expected one of {sorted(_STATE_DTYPES)}"
+        ) from None
+
 
 def _hash_block(parent: str | None, tokens: Sequence[int]) -> str:
     digest = hashlib.blake2b(digest_size=16)
     digest.update(b"root" if parent is None else parent.encode("ascii"))
-    for token in tokens:
-        digest.update(int(token).to_bytes(8, "little", signed=False))
+    digest.update(struct.pack(f"<{len(tokens)}q", *tokens))
     return digest.hexdigest()
 
 
@@ -41,27 +60,35 @@ class StateCheckpoint:
     """GDN states at one prefix boundary (all GDN layers, one active slot)."""
 
     conv_state: torch.Tensor  # (L, conv_dim, keep) model dtype
-    rec_q: torch.Tensor  # (L, HV, Dv, Dk) int8
-    rec_scale: torch.Tensor  # (L, HV, 1, Dk) float32
+    rec_state: torch.Tensor  # (L, HV, Dv, Dk) int8-quantized or raw state dtype
+    rec_scale: torch.Tensor | None  # (L, HV, 1, Dk) float32; None for raw dtypes
 
 
 class StateCaptureBuffer(StateCheckpoint):
     """Temporary buffer filled layer-by-layer during one prefill forward."""
 
-    def __init__(self, conv_state: torch.Tensor, rec_q: torch.Tensor, rec_scale: torch.Tensor) -> None:
-        super().__init__(conv_state=conv_state, rec_q=rec_q, rec_scale=rec_scale)
+    def __init__(
+        self,
+        conv_state: torch.Tensor,
+        rec_state: torch.Tensor,
+        rec_scale: torch.Tensor | None,
+    ) -> None:
+        super().__init__(conv_state=conv_state, rec_state=rec_state, rec_scale=rec_scale)
         self.filled = [False] * conv_state.shape[0]
 
     @torch.no_grad()
     def write_layer(self, layer_index: int, conv_slot: torch.Tensor, rec_slot: torch.Tensor) -> None:
-        """Store one GDN layer's conv state and int8-quantized recurrent state."""
+        """Store one GDN layer's conv state and recurrent state (quantized or raw)."""
         self.conv_state[layer_index].copy_(conv_slot)
-        fp32 = rec_slot.float()
-        amax = fp32.abs().amax(dim=-2, keepdim=True).clamp(min=1e-8)
-        scale = amax / 127.0
-        q = torch.round(fp32 / scale).clamp(-127, 127).to(torch.int8)
-        self.rec_q[layer_index].copy_(q)
-        self.rec_scale[layer_index].copy_(scale)
+        if self.rec_scale is not None:
+            fp32 = rec_slot.float()
+            amax = fp32.abs().amax(dim=-2, keepdim=True).clamp(min=1e-8)
+            scale = amax / 127.0
+            q = torch.round(fp32 / scale).clamp(-127, 127).to(torch.int8)
+            self.rec_state[layer_index].copy_(q)
+            self.rec_scale[layer_index].copy_(scale)
+        else:
+            self.rec_state[layer_index].copy_(rec_slot)
         self.filled[layer_index] = True
 
     def complete(self) -> bool:
@@ -79,6 +106,7 @@ class PrefixCache:
         block_size: int,
         state_interval: int,
         max_states: int,
+        state_dtype: str = "int8",
     ) -> None:
         if state_interval <= 0 or state_interval % block_size != 0:
             raise ValueError(
@@ -92,8 +120,16 @@ class PrefixCache:
         self.block_size = block_size
         self.state_interval = state_interval
         self.max_states = max_states
+        self.state_dtype = _resolve_state_dtype(state_dtype)
+        self.quantize_state = self.state_dtype == torch.int8
         self.has_gdn = gdn_pool is not None and len(gdn_pool.layer_ids) > 0
         self._states: OrderedDict[str, StateCheckpoint] = OrderedDict()
+        # Bumped when the checkpoint key set changes (new capture / eviction).
+        self._version = 0
+
+    @property
+    def version(self) -> int:
+        return self._version
 
     # ------------------------------------------------------------------ hashing
     def _hash_block(self, parent: str | None, tokens: Sequence[int]) -> str:
@@ -103,21 +139,35 @@ class PrefixCache:
         """Chain hashes for all full blocks of ``token_ids``."""
         bs = self.block_size
         num_full = len(token_ids) // bs
+        if num_full == 0:
+            return []
+        packed = struct.pack(f"<{num_full * bs}q", *token_ids[: num_full * bs])
+        step = bs * 8
         hashes: list[str] = []
-        parent: str | None = None
+        parent = "root"
         for block_index in range(num_full):
-            start = block_index * bs
-            parent = self._hash_block(parent, token_ids[start : start + bs])
+            digest = hashlib.blake2b(digest_size=16)
+            digest.update(parent.encode("ascii"))
+            digest.update(packed[block_index * step : (block_index + 1) * step])
+            parent = digest.hexdigest()
             hashes.append(parent)
         return hashes
 
     # ------------------------------------------------------------------ lookup
-    def match(self, token_ids: Sequence[int]) -> PrefixMatch:
-        """Longest cached prefix whose KV blocks and GDN state are both present."""
+    def match(
+        self, token_ids: Sequence[int], hashes: Sequence[str] | None = None
+    ) -> PrefixMatch:
+        """Longest cached prefix whose KV blocks and GDN state are both present.
+
+        ``hashes`` may pass a precomputed chain from :meth:`block_hashes` to skip
+        re-hashing. GDN checkpoints are keyed by the hash of the last matched block,
+        so any cached block boundary can hit (interval and tail boundaries alike).
+        """
         bs = self.block_size
         if len(token_ids) <= 1:
             return PrefixMatch()
-        hashes = self.block_hashes(token_ids)
+        if hashes is None:
+            hashes = self.block_hashes(token_ids)
         max_blocks = min(len(hashes), (len(token_ids) - 1) // bs)
         matched = 0
         for block_index in range(max_blocks):
@@ -129,15 +179,13 @@ class PrefixCache:
 
         checkpoint_key: str | None = None
         if self.has_gdn:
-            stride_blocks = self.state_interval // bs
-            matched = (matched // stride_blocks) * stride_blocks
-            while matched > 0:
-                key = hashes[matched - 1]
+            for block_count in range(matched, 0, -1):
+                key = hashes[block_count - 1]
                 if key in self._states:
+                    matched = block_count
                     checkpoint_key = key
                     break
-                matched -= stride_blocks
-            if matched == 0:
+            if checkpoint_key is None:
                 return PrefixMatch()
         else:
             checkpoint_key = hashes[matched - 1]
@@ -146,18 +194,22 @@ class PrefixCache:
         return PrefixMatch(
             prefix_len=matched * bs,
             block_ids=block_ids,
-            block_hashes=hashes[:matched],
+            block_hashes=list(hashes[:matched]),
             checkpoint_key=checkpoint_key,
         )
 
     # ------------------------------------------------------------------ state cache
     def capture_positions(self, prompt_len: int, prefix_len: int) -> list[int]:
-        """Token boundaries (multiples of ``state_interval``) to snapshot."""
+        """Token boundaries to snapshot: interval multiples plus the tail block boundary."""
         if not self.has_gdn:
             return []
         interval = self.state_interval
         first = ((prefix_len // interval) + 1) * interval
-        return [pos for pos in range(first, prompt_len + 1, interval)]
+        positions = [pos for pos in range(first, prompt_len + 1, interval)]
+        tail = (prompt_len // self.block_size) * self.block_size
+        if tail > prefix_len and (not positions or positions[-1] < tail):
+            positions.append(tail)
+        return positions
 
     def new_capture_buffer(self) -> StateCaptureBuffer:
         assert self.gdn_pool is not None
@@ -169,18 +221,24 @@ class PrefixCache:
         head_v_dim = pool.recurrent_state.shape[3]
         head_k_dim = pool.recurrent_state.shape[4]
         device = pool.conv_state.device
+        rec_state = torch.empty(
+            (num_layers, num_v_heads, head_v_dim, head_k_dim),
+            dtype=self.state_dtype,
+            device=device,
+        )
+        rec_scale = (
+            torch.empty(
+                (num_layers, num_v_heads, 1, head_k_dim), dtype=torch.float32, device=device
+            )
+            if self.quantize_state
+            else None
+        )
         return StateCaptureBuffer(
             conv_state=torch.empty(
                 (num_layers, conv_dim, keep), dtype=pool.conv_state.dtype, device=device
             ),
-            rec_q=torch.empty(
-                (num_layers, num_v_heads, head_v_dim, head_k_dim),
-                dtype=torch.int8,
-                device=device,
-            ),
-            rec_scale=torch.empty(
-                (num_layers, num_v_heads, 1, head_k_dim), dtype=torch.float32, device=device
-            ),
+            rec_state=rec_state,
+            rec_scale=rec_scale,
         )
 
     def commit_capture(self, key: str, buffer: StateCaptureBuffer) -> bool:
@@ -193,7 +251,30 @@ class PrefixCache:
         self._states[key] = buffer
         while len(self._states) > self.max_states:
             self._states.popitem(last=False)
+        self._version += 1
         return True
+
+    @torch.no_grad()
+    def capture_slot(self, key: str, slot: int) -> bool:
+        """Snapshot a live GDN state slot into the cache (decode-time capture)."""
+        if not self.has_gdn or self.gdn_pool is None:
+            return False
+        if key in self._states:
+            self._states.move_to_end(key)
+            return False
+        pool = self.gdn_pool
+        buffer = self.new_capture_buffer()
+        buffer.conv_state.copy_(pool.conv_state[:, slot])
+        rec = pool.recurrent_state[:, slot].float()
+        if buffer.rec_scale is not None:
+            amax = rec.abs().amax(dim=-2, keepdim=True).clamp(min=1e-8)
+            scale = amax / 127.0
+            buffer.rec_state.copy_(torch.round(rec / scale).clamp(-127, 127).to(torch.int8))
+            buffer.rec_scale.copy_(scale)
+        else:
+            buffer.rec_state.copy_(rec)
+        buffer.filled = [True] * len(buffer.filled)
+        return self.commit_capture(key, buffer)
 
     def has_state(self, key: str) -> bool:
         return key in self._states
@@ -207,7 +288,9 @@ class PrefixCache:
         self._states.move_to_end(key)
         pool = self.gdn_pool
         pool.conv_state[:, slot].copy_(checkpoint.conv_state)
-        rec = checkpoint.rec_q.float() * checkpoint.rec_scale
+        rec = checkpoint.rec_state.float()
+        if checkpoint.rec_scale is not None:
+            rec = rec * checkpoint.rec_scale
         pool.recurrent_state[:, slot].copy_(rec)
         return True
 

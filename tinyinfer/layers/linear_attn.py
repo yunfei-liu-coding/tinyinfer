@@ -259,7 +259,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     ) -> None:
         """Store the last ``K - 1`` raw conv inputs of each prefill sequence."""
         k_state = self.conv_kernel_size - 1
-        cu_seqlens = forward_batch.cu_seqlens_q.tolist()
+        cu_seqlens = forward_batch.cu_seqlens_q_host()
         for seq_idx in range(forward_batch.num_prefill_seqs):
             start, end = cu_seqlens[seq_idx], cu_seqlens[seq_idx + 1]
             seq = mixed_qkv[start:end]
@@ -271,7 +271,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     (k_state, self.conv_dim), dtype=mixed_qkv.dtype, device=mixed_qkv.device
                 )
                 tail[k_state - length :] = seq
-            slot = int(forward_batch.req_slots[row_offset + seq_idx])
+            slot = forward_batch.req_slots_host()[row_offset + seq_idx]
             conv_state[slot].copy_(tail.t())
 
     def _prefill_chunked(
@@ -296,13 +296,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         conv_weight = self.conv1d.weight
         split_sizes = (self.key_dim, self.key_dim, self.value_dim)
         keep = self.conv_kernel_size - 1
-        cu_seqlens = forward_batch.cu_seqlens_q.tolist()
+        cu_seqlens = forward_batch.cu_seqlens_q_host()
         num_prefill = forward_batch.num_prefill_seqs
         num_tokens = mixed_qkv.shape[0]
         dtype = mixed_qkv.dtype
         device = mixed_qkv.device
         prefix_lens = forward_batch.prefix_lens
         capture_map = forward_batch.prefix_capture or {}
+        slot_list = forward_batch.req_slots_host()
         layer_index = self.state_pool.layer_index(self.layer_id)
 
         q = torch.empty((num_tokens, self.key_dim), dtype=dtype, device=device)
@@ -318,7 +319,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if length <= 0:
                 continue
             prefix_len = int(prefix_lens[seq_index]) if prefix_lens is not None else 0
-            slot = int(forward_batch.req_slots[row_offset + seq_index])
+            slot = slot_list[row_offset + seq_index]
             state = rec_state[slot].unsqueeze(0).clone()
             bounds = sorted(
                 pos - prefix_len
@@ -375,6 +376,100 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     capture.write_layer(layer_index, conv_state[slot], state[0])
             rec_state[slot].copy_(state[0])
         return q, k, v, out
+
+    def _prefill_batched(
+        self,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        row_offset: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Batched ragged prefill from restored GDN states (no state captures).
+
+        Each sequence's conv history is prepended to its suffix so one ragged
+        ``causal_conv`` and one ragged ``attention_gdn`` cover every prefill
+        sequence instead of looping per sequence and per chunk.
+        """
+        assert self.state_pool is not None
+        assert forward_batch.cu_seqlens_q is not None
+        conv_state, rec_state = self.state_pool.layer_state(self.layer_id)
+        conv_weight = self.conv1d.weight
+        split_sizes = (self.key_dim, self.key_dim, self.value_dim)
+        keep = self.conv_kernel_size - 1
+        num_prefill = forward_batch.num_prefill_seqs
+        num_tokens = mixed_qkv.shape[0]
+        device = mixed_qkv.device
+        cu_q = forward_batch.cu_seqlens_q
+        slots = forward_batch.req_slots[row_offset : row_offset + num_prefill].to(torch.int64)
+        slot_list = forward_batch.req_slots_host()
+
+        if keep > 0:
+            cu_q_list = forward_batch.cu_seqlens_q_host()
+            parts: list[torch.Tensor] = []
+            for seq_index in range(num_prefill):
+                parts.append(
+                    conv_state[slot_list[row_offset + seq_index]].transpose(0, 1)
+                )
+                parts.append(mixed_qkv[cu_q_list[seq_index] : cu_q_list[seq_index + 1]])
+            conv_in = torch.cat(parts, dim=0)
+            cu_conv_list = forward_batch.prefill_conv_cu
+            cu_conv = forward_batch.prefill_conv_cu_tensor
+            if cu_conv_list is None or cu_conv is None:
+                cu_conv_list = [cu_q_list[0]] + [
+                    cu_q_list[i + 1] + (i + 1) * keep for i in range(num_prefill)
+                ]
+                cu_conv = torch.tensor(cu_conv_list, dtype=cu_q.dtype, device=device)
+                forward_batch.prefill_conv_cu = cu_conv_list
+                forward_batch.prefill_conv_cu_tensor = cu_conv
+            q_all, k_all, v_all = tinyops.causal_conv(
+                conv_in, conv_weight, split_sizes, "silu", cu_seqlens=cu_conv
+            )
+            strip = forward_batch.prefill_conv_index
+            if strip is None:
+                strip = torch.cat(
+                    [
+                        torch.arange(
+                            cu_conv_list[seq_index] + keep,
+                            cu_conv_list[seq_index + 1],
+                            dtype=torch.int64,
+                            device=device,
+                        )
+                        for seq_index in range(num_prefill)
+                    ]
+                )
+                forward_batch.prefill_conv_index = strip
+            q = q_all.index_select(0, strip)
+            k = k_all.index_select(0, strip)
+            v = v_all.index_select(0, strip)
+            for seq_index in range(num_prefill):
+                end = cu_conv_list[seq_index + 1]
+                conv_state[slot_list[row_offset + seq_index]].copy_(
+                    conv_in[end - keep : end].transpose(0, 1)
+                )
+        else:
+            q, k, v = tinyops.causal_conv(
+                mixed_qkv, conv_weight, split_sizes, "silu", cu_seqlens=cu_q
+            )
+
+        initial_state = rec_state[slots].contiguous()
+        out, _ = tinyops.attention_gdn(
+            q.view(num_tokens, self.num_k_heads, self.head_k_dim),
+            k.view(num_tokens, self.num_k_heads, self.head_k_dim),
+            v.view(num_tokens, self.num_v_heads, self.head_v_dim),
+            a,
+            b,
+            self.A_log,
+            self.dt_bias,
+            scale=self.scale,
+            use_qk_l2norm=True,
+            l2norm_eps=self.l2norm_eps,
+            initial_state=initial_state,
+            cu_seqlens=cu_q,
+        )
+        rec_state[slots] = initial_state
+        return q, k, v, out.view(num_tokens, self.num_v_heads, self.head_v_dim)
 
     def forward(
         self,
@@ -472,13 +567,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     state_indices=forward_batch.req_slots[:num_decode],
                 )
                 out[:num_decode] = out_dec.squeeze(1)
-            qp, kp, vp, out_pre = self._prefill_chunked(
-                mixed_qkv[num_decode:],
-                a[num_decode:],
-                b[num_decode:],
-                forward_batch,
-                row_offset=num_decode,
-            )
+            if not forward_batch.prefix_capture and any(prefix_lens):
+                qp, kp, vp, out_pre = self._prefill_batched(
+                    mixed_qkv[num_decode:],
+                    a[num_decode:],
+                    b[num_decode:],
+                    forward_batch,
+                    row_offset=num_decode,
+                )
+            else:
+                qp, kp, vp, out_pre = self._prefill_chunked(
+                    mixed_qkv[num_decode:],
+                    a[num_decode:],
+                    b[num_decode:],
+                    forward_batch,
+                    row_offset=num_decode,
+                )
             q_flat[num_decode:] = qp
             k_flat[num_decode:] = kp
             v_flat[num_decode:] = vp

@@ -117,7 +117,7 @@ class PagedAttentionBackend:
         kv_pool: KVCachePool,
         row_offset: int,
     ) -> torch.Tensor:
-        """Prefill attention over ragged suffix tokens, optionally with cached prefix KV."""
+        """Prefill attention over ragged suffix tokens, reading cached prefix KV in place."""
         prefix_lens = forward_batch.prefix_lens
         if prefix_lens is None or not any(prefix_lens):
             return tinyops.attention_prefill(
@@ -129,41 +129,35 @@ class PagedAttentionBackend:
                 cu_seqlens_q=forward_batch.cu_seqlens_q,
             )
         k_cache, v_cache = kv_pool.layer_kv(layer_id)
-        block_size = kv_pool.block_size
-        cu_q = forward_batch.cu_seqlens_q.tolist()
-        k_parts: list[torch.Tensor] = []
-        v_parts: list[torch.Tensor] = []
-        cu_k = [0]
-        for seq_index, raw_prefix_len in enumerate(prefix_lens):
-            prefix_len = int(raw_prefix_len)
-            if prefix_len > 0:
-                if prefix_len % block_size != 0:
-                    raise RuntimeError(
-                        f"prefix length {prefix_len} must be a multiple of block_size {block_size}"
-                    )
-                blocks = forward_batch.block_tables[
-                    row_offset + seq_index, : prefix_len // block_size
-                ].to(torch.int64)
-                positions = torch.arange(prefix_len, dtype=torch.int64, device=q.device)
-                block_ids = blocks[positions // block_size]
-                offsets = positions % block_size
-                k_parts.append(k_cache[block_ids, :, offsets, :])
-                v_parts.append(v_cache[block_ids, :, offsets, :])
-            start, end = int(cu_q[seq_index]), int(cu_q[seq_index + 1])
-            k_parts.append(k[start:end])
-            v_parts.append(v[start:end])
-            cu_k.append(cu_k[-1] + prefix_len + (end - start))
-        k_all = torch.cat(k_parts, dim=0)
-        v_all = torch.cat(v_parts, dim=0)
-        cu_k_tensor = torch.tensor(cu_k, dtype=torch.int32, device=q.device)
+        num_prefill = len(prefix_lens)
+        prefix_lens_tensor = forward_batch.prefix_lens_tensor
+        if prefix_lens_tensor is None:
+            prefix_lens_tensor = torch.tensor(prefix_lens, dtype=torch.int32, device=q.device)
+            forward_batch.prefix_lens_tensor = prefix_lens_tensor
+        # Short suffix over a long cached prefix leaves the default grid far below
+        # full occupancy; split the KV tiles across CTAs and reduce afterwards.
+        kv_splits = 0
+        if q.shape[0] <= 64:
+            cu_q = forward_batch.cu_seqlens_q_host()
+            max_k = max(
+                int(prefix_lens[seq_index]) + cu_q[seq_index + 1] - cu_q[seq_index]
+                for seq_index in range(num_prefill)
+            )
+            kv_splits = min(8, max(1, (max_k + 255) // 256))
+            if kv_splits <= 1:
+                kv_splits = 0
         return tinyops.attention_prefill(
             q,
-            k_all,
-            v_all,
+            k,
+            v,
             is_causal=True,
             sm_scale=self.sm_scale,
             cu_seqlens_q=forward_batch.cu_seqlens_q,
-            cu_seqlens_k=cu_k_tensor,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=forward_batch.block_tables[row_offset : row_offset + num_prefill],
+            prefix_lens=prefix_lens_tensor,
+            kv_splits=kv_splits,
         )
 
 

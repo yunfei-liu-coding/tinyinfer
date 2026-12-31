@@ -152,6 +152,7 @@ class ServerArgs:
     enable_prefix_caching: bool = True
     prefix_cache_state_interval: int = 256
     prefix_cache_max_states: int = 4
+    prefix_cache_state_dtype: str = "int8"
 
     @property
     def torch_dtype(self) -> torch.dtype:

@@ -104,6 +104,7 @@ class Engine:
             prefix_cache=args.enable_prefix_caching,
             prefix_cache_state_interval=args.prefix_cache_state_interval,
             prefix_cache_max_states=args.prefix_cache_max_states,
+            prefix_cache_state_dtype=args.prefix_cache_state_dtype,
         )
         self._incoming: queue.Queue = queue.Queue()
         self._pending: dict[str, _PendingRequest] = {}

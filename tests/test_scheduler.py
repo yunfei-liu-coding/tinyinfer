@@ -353,6 +353,221 @@ def test_scheduler_prefix_cache() -> None:
     print("scheduler prefix cache ok")
 
 
+def test_scheduler_prefix_cache_batched() -> None:
+    block_size = 4
+    interval = 8
+    shared = [1, 5, 9, 3, 7, 2, 11, 4, 8, 6, 10, 12, 13, 14, 15, 16]
+    prompt_a = shared  # 16 tokens: tail checkpoint at 16 plus interval checkpoint at 8
+    prompt_b1 = shared + [21, 22]  # hit 16, suffix 2 tokens: no new capture boundary
+    prompt_b2 = shared + [23, 24]
+    prompt_c = [40, 41]  # fresh short prompt: no full block, no capture boundary
+    num_new = 4
+    hf_model = make_tiny_hf_model()
+    with tempfile.TemporaryDirectory() as tmp:
+        hf_model.save_pretrained(tmp)
+        config = ModelConfig.from_pretrained(tmp)
+        model = load_model(tmp, device=torch.device("cpu"), dtype=torch.float32)
+        model.eval()
+
+        def run(prompts: list[list[int]], enable: bool, state_dtype: str = "int8"):
+            runner = ModelRunner(
+                model, config, max_seq_len=64, block_size=block_size, num_slots=2
+            )
+            scheduler = Scheduler(
+                runner,
+                config,
+                max_running_reqs=2,
+                max_num_batched_tokens=64,
+                max_context_len=64,
+                prefix_cache=enable,
+                prefix_cache_state_interval=interval,
+                prefix_cache_max_states=4,
+                prefix_cache_state_dtype=state_dtype,
+            )
+            reqs = [
+                scheduler.add_request(prompt, SamplingParams(max_new_tokens=num_new))
+                for prompt in prompts
+            ]
+            _drain(scheduler)
+            return reqs, scheduler, runner
+
+        ref_a, _, _ = run([prompt_a], False)
+        ref_b1, _, _ = run([prompt_b1], False)
+        ref_b2, _, _ = run([prompt_b2], False)
+        ref_c, _, _ = run([prompt_c], False)
+
+        from tinyinfer.layers.linear_attn import Qwen3_5GatedDeltaNet
+
+        batched_calls = 0
+        original_batched = Qwen3_5GatedDeltaNet._prefill_batched
+
+        def spy_batched(self, *args, **kwargs):
+            nonlocal batched_calls
+            batched_calls += 1
+            return original_batched(self, *args, **kwargs)
+
+        Qwen3_5GatedDeltaNet._prefill_batched = spy_batched
+        try:
+            runner = ModelRunner(
+                model, config, max_seq_len=64, block_size=block_size, num_slots=2
+            )
+            scheduler = Scheduler(
+                runner,
+                config,
+                max_running_reqs=2,
+                max_num_batched_tokens=64,
+                max_context_len=64,
+                prefix_cache=True,
+                prefix_cache_state_interval=interval,
+                prefix_cache_max_states=4,
+            )
+            req_a = scheduler.add_request(prompt_a, SamplingParams(max_new_tokens=1))
+            _drain(scheduler)
+            assert req_a.output_ids == ref_a[0].output_ids[:1]
+            assert scheduler.prefix_cache_stats["hits"] == 0
+
+            # Two prefix hits in one prefill batch with a suffix shorter than a
+            # block: no capture boundary, so the batched ragged GDN path runs
+            # (one call per GDN layer instead of per-sequence chunks).
+            req_b1 = scheduler.add_request(prompt_b1, SamplingParams(max_new_tokens=num_new))
+            req_b2 = scheduler.add_request(prompt_b2, SamplingParams(max_new_tokens=num_new))
+            _drain(scheduler)
+            assert req_b1.output_ids == ref_b1[0].output_ids, (
+                req_b1.output_ids,
+                ref_b1[0].output_ids,
+            )
+            assert req_b2.output_ids == ref_b2[0].output_ids, (
+                req_b2.output_ids,
+                ref_b2[0].output_ids,
+            )
+            stats = scheduler.prefix_cache_stats
+            assert stats["hits"] == 2, stats
+            assert stats["matched_tokens"] == 32, stats
+            assert stats["checkpoint_hits"] == 2, stats
+            assert batched_calls == 1, batched_calls
+
+            # Mixed batch: one prefix hit plus a fresh short prompt (zero prefix)
+            # in the same batched ragged call.
+            req_b3 = scheduler.add_request(prompt_b1, SamplingParams(max_new_tokens=num_new))
+            req_c = scheduler.add_request(prompt_c, SamplingParams(max_new_tokens=num_new))
+            _drain(scheduler)
+            assert req_b3.output_ids == ref_b1[0].output_ids, (
+                req_b3.output_ids,
+                ref_b1[0].output_ids,
+            )
+            assert req_c.output_ids == ref_c[0].output_ids, (req_c.output_ids, ref_c[0].output_ids)
+            stats = scheduler.prefix_cache_stats
+            assert stats["hits"] == 3, stats
+            assert stats["matched_tokens"] == 48, stats
+            assert stats["checkpoint_hits"] == 3, stats
+            assert batched_calls == 2, batched_calls
+            assert runner.kv_pool.num_available_blocks == runner.kv_pool.num_blocks
+            assert len(scheduler.free_slots) == 2
+        finally:
+            Qwen3_5GatedDeltaNet._prefill_batched = original_batched
+
+        # Configurable checkpoint dtype: raw bfloat16 / float32 restore too.
+        for state_dtype in ("bfloat16", "float32"):
+            runner_d = ModelRunner(
+                model, config, max_seq_len=64, block_size=block_size, num_slots=2
+            )
+            scheduler_d = Scheduler(
+                runner_d,
+                config,
+                max_running_reqs=2,
+                max_num_batched_tokens=64,
+                max_context_len=64,
+                prefix_cache=True,
+                prefix_cache_state_interval=interval,
+                prefix_cache_max_states=4,
+                prefix_cache_state_dtype=state_dtype,
+            )
+            req_da = scheduler_d.add_request(prompt_a, SamplingParams(max_new_tokens=1))
+            _drain(scheduler_d)
+            assert req_da.output_ids == ref_a[0].output_ids[:1]
+            req_db = scheduler_d.add_request(prompt_b1, SamplingParams(max_new_tokens=num_new))
+            _drain(scheduler_d)
+            assert req_db.output_ids == ref_b1[0].output_ids, (
+                state_dtype,
+                req_db.output_ids,
+                ref_b1[0].output_ids,
+            )
+            stats_d = scheduler_d.prefix_cache_stats
+            assert stats_d["hits"] == 1 and stats_d["checkpoint_hits"] == 1, stats_d
+            assert stats_d["matched_tokens"] == 16, stats_d
+            assert runner_d.kv_pool.num_available_blocks == runner_d.kv_pool.num_blocks
+    print("scheduler prefix cache batched ok")
+
+
+def test_scheduler_prefix_cache_multiturn() -> None:
+    block_size = 4
+    interval = 8
+    prompt_a = [1, 5, 9, 3, 7, 2, 11, 4]  # 8 tokens: 2 prompt blocks
+    num_new = 12  # generated tokens fill 3 more blocks (16 tokens total in KV)
+    turn2_new = 4
+    hf_model = make_tiny_hf_model()
+    with tempfile.TemporaryDirectory() as tmp:
+        hf_model.save_pretrained(tmp)
+        config = ModelConfig.from_pretrained(tmp)
+        model = load_model(tmp, device=torch.device("cpu"), dtype=torch.float32)
+        model.eval()
+
+        def make_scheduler(enable: bool, state_dtype: str = "int8"):
+            runner = ModelRunner(
+                model, config, max_seq_len=64, block_size=block_size, num_slots=2
+            )
+            scheduler = Scheduler(
+                runner,
+                config,
+                max_running_reqs=2,
+                max_num_batched_tokens=64,
+                max_context_len=64,
+                prefix_cache=enable,
+                prefix_cache_state_interval=interval,
+                prefix_cache_max_states=8,
+                prefix_cache_state_dtype=state_dtype,
+            )
+            return runner, scheduler
+
+        # Reference: no prefix cache, two turns with the second prompt extending
+        # the first turn's prompt + generated tokens.
+        _, ref_sched = make_scheduler(False)
+        turn1_ref = ref_sched.add_request(prompt_a, SamplingParams(max_new_tokens=num_new))
+        _drain(ref_sched)
+        prompt_b = prompt_a + turn1_ref.output_ids
+        turn2_ref = ref_sched.add_request(prompt_b, SamplingParams(max_new_tokens=turn2_new))
+        _drain(ref_sched)
+
+        for state_dtype in ("int8", "bfloat16"):
+            runner, scheduler = make_scheduler(True, state_dtype)
+            turn1 = scheduler.add_request(prompt_a, SamplingParams(max_new_tokens=num_new))
+            _drain(scheduler)
+            assert turn1.output_ids == turn1_ref.output_ids, (
+                state_dtype,
+                turn1.output_ids,
+                turn1_ref.output_ids,
+            )
+            assert scheduler.prefix_cache_stats["hits"] == 0
+            # Decode-time capture: the last full generated block (16 tokens in KV)
+            # has a GDN state checkpoint even though it was not a prefill boundary.
+            turn2 = scheduler.add_request(prompt_b, SamplingParams(max_new_tokens=turn2_new))
+            _drain(scheduler)
+            assert turn2.output_ids == turn2_ref.output_ids, (
+                state_dtype,
+                turn2.output_ids,
+                turn2_ref.output_ids,
+            )
+            stats = scheduler.prefix_cache_stats
+            assert stats["queries"] == 2, stats
+            assert stats["hits"] == 1, stats
+            assert stats["matched_tokens"] == 16, stats
+            assert stats["checkpoint_hits"] == 1, stats
+            assert stats["prefill_tokens"] == len(prompt_a) + len(prompt_b) - 16, stats
+            assert runner.kv_pool.num_available_blocks == runner.kv_pool.num_blocks
+            assert len(scheduler.free_slots) == 2
+    print("scheduler prefix cache multiturn ok")
+
+
 def test_scheduler_real() -> None:
     _require_checkpoint()
     from transformers import AutoTokenizer
@@ -417,6 +632,8 @@ def main() -> int:
     test_pool_management()
     test_scheduler_synthetic()
     test_scheduler_prefix_cache()
+    test_scheduler_prefix_cache_batched()
+    test_scheduler_prefix_cache_multiturn()
     if not os.path.isdir(MODEL_PATH):
         print(f"checkpoint not found: {MODEL_PATH}")
         return 1

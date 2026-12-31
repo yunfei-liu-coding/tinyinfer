@@ -47,6 +47,12 @@ class KVCachePool:
         self._hash_to_block: dict[str, int] = {}
         # Cached blocks with ref_count == 0, oldest first (LRU eviction order).
         self._cache_lru: OrderedDict[int, None] = OrderedDict()
+        # Bumped on any mutation so callers can cache lookup results.
+        self._version = 0
+
+    @property
+    def version(self) -> int:
+        return self._version
 
     @property
     def num_free_blocks(self) -> int:
@@ -80,6 +86,7 @@ class KVCachePool:
                 )
             self._ref_count[block_id] = 1
             result.append(block_id)
+        self._version += 1
         return result
 
     def free(self, block_ids: Sequence[int]) -> None:
@@ -95,12 +102,29 @@ class KVCachePool:
                 self._cache_lru.move_to_end(block_id)
             else:
                 self._free_blocks.append(block_id)
+        self._version += 1
 
     def acquire(self, block_id: int) -> None:
         """Pin an existing (cached) block for a new request."""
         block_id = int(block_id)
         self._ref_count[block_id] += 1
         self._cache_lru.pop(block_id, None)
+        self._version += 1
+
+    def acquire_many(self, block_ids: Sequence[int]) -> None:
+        """Pin several cached blocks for a new request in one call."""
+        ref_count = self._ref_count
+        lru = self._cache_lru
+        for raw_id in block_ids:
+            block_id = int(raw_id)
+            ref_count[block_id] += 1
+            lru.pop(block_id, None)
+        self._version += 1
+
+    def count_evictable(self, block_ids: Sequence[int]) -> int:
+        """Number of ``block_ids`` currently evictable (cached, unreferenced)."""
+        lru = self._cache_lru
+        return sum(1 for raw_id in block_ids if int(raw_id) in lru)
 
     def lookup(self, block_hash: str) -> int | None:
         return self._hash_to_block.get(block_hash)
@@ -126,6 +150,7 @@ class KVCachePool:
         self._hash_to_block[block_hash] = block_id
         if self._ref_count[block_id] == 0:
             self._cache_lru[block_id] = None
+        self._version += 1
         return True
 
     def _unregister_block(self, block_id: int) -> None:
@@ -133,6 +158,7 @@ class KVCachePool:
         if block_hash is not None and self._hash_to_block.get(block_hash) == block_id:
             del self._hash_to_block[block_hash]
         self._block_hash[block_id] = None
+        self._version += 1
 
     def layer_kv(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         index = self._layer_index[layer_id]

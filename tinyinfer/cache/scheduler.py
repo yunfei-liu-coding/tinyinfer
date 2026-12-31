@@ -40,6 +40,9 @@ class Request:
     # Prefix-cache state.
     prefix_len: int = 0  # matched cached prefix tokens skipped during prefill
     block_hashes: list[str | None] = field(default_factory=list)
+    prompt_hashes: list[str] | None = None  # lazily cached chain hashes of prompt blocks
+    registered_blocks: int = 0  # leading blocks already registered in the prefix cache
+    match_cache: tuple[int, int, object, int] | None = None  # (kv_ver, state_ver, match, evictable)
 
     @property
     def is_finished(self) -> bool:
@@ -77,6 +80,7 @@ class Scheduler:
         prefix_cache: bool = False,
         prefix_cache_state_interval: int = 256,
         prefix_cache_max_states: int = 4,
+        prefix_cache_state_dtype: str = "int8",
     ) -> None:
         if max_running_reqs <= 0:
             raise ValueError("max_running_reqs must be positive")
@@ -113,6 +117,7 @@ class Scheduler:
                 block_size=self.block_size,
                 state_interval=prefix_cache_state_interval,
                 max_states=prefix_cache_max_states,
+                state_dtype=prefix_cache_state_dtype,
             )
             if self.prefix_cache_enabled
             else None
@@ -195,15 +200,17 @@ class Scheduler:
 
     def _ensure_blocks(self, request: Request, seq_len: int) -> bool:
         needed = math.ceil(seq_len / self.block_size)
-        if needed > len(request.block_ids):
-            extra = needed - len(request.block_ids)
+        old_len = len(request.block_ids)
+        if needed > old_len:
+            extra = needed - old_len
             if extra > self.kv_pool.num_available_blocks:
                 return False
-            request.block_ids.extend(self.kv_pool.allocate(extra))
+            new_blocks = self.kv_pool.allocate(extra)
+            request.block_ids.extend(new_blocks)
             if self.prefix_cache_enabled:
                 request.block_hashes.extend([None] * extra)
-            row = torch.tensor(request.block_ids, dtype=torch.int32, device=self.device)
-            self.block_tables[request.slot, : len(request.block_ids)] = row
+            row = torch.tensor(new_blocks, dtype=torch.int32, device=self.device)
+            self.block_tables[request.slot, old_len:needed] = row
         return True
 
     def _free_request_resources(self, request: Request) -> None:
@@ -225,10 +232,11 @@ class Scheduler:
         for request in requests:
             written_len = len(request.prompt_ids) + len(request.output_ids)
             full_blocks = min(written_len // block_size, len(request.block_ids))
-            if full_blocks <= 0:
+            start = request.registered_blocks
+            if full_blocks <= start:
                 continue
             tokens: list[int] | None = None
-            for block_index in range(full_blocks):
+            for block_index in range(start, full_blocks):
                 block_hash = (
                     request.block_hashes[block_index]
                     if block_index < len(request.block_hashes)
@@ -244,6 +252,49 @@ class Scheduler:
                     )
                     request.block_hashes[block_index] = block_hash
                 self.kv_pool.register_full(request.block_ids[block_index], block_hash)
+            request.registered_blocks = full_blocks
+
+    def _block_hash_at(self, request: Request, block_index: int) -> str:
+        """Chain hash of ``block_index`` over prompt + generated tokens, cached on the request."""
+        assert self.prefix_cache is not None
+        hashes = request.block_hashes
+        while len(hashes) <= block_index:
+            hashes.append(None)
+        if hashes[block_index] is None:
+            tokens = request.prompt_ids + request.output_ids
+            bs = self.block_size
+            for i in range(block_index + 1):
+                if hashes[i] is not None:
+                    continue
+                parent = hashes[i - 1] if i > 0 else None
+                hashes[i] = self.prefix_cache._hash_block(
+                    parent, tokens[i * bs : (i + 1) * bs]
+                )
+        return hashes[block_index]
+
+    def _plan_decode_captures(self, decode_reqs: Sequence[Request]) -> dict[int, str]:
+        """Plan GDN state snapshots for decode sequences that complete a full block."""
+        if self.prefix_cache is None or not self.prefix_cache.has_gdn or not decode_reqs:
+            return {}
+        block_size = self.block_size
+        cache = self.prefix_cache
+        plan: dict[int, str] = {}
+        planned: set[str] = set()
+        for row, request in enumerate(decode_reqs):
+            written_len = request.seq_len + 1
+            if written_len % block_size != 0:
+                continue
+            block_index = written_len // block_size - 1
+            if block_index >= len(request.block_ids):
+                continue
+            key = self._block_hash_at(request, block_index)
+            if key in planned or cache.has_state(key):
+                continue
+            planned.add(key)
+            plan[row] = key
+            if len(plan) >= cache.max_states:
+                break
+        return plan
 
     def _plan_prefix_captures(
         self, prefill_reqs: Sequence[Request]
@@ -266,12 +317,13 @@ class Scheduler:
             ]
             per_request.append((seq_index, request, valid))
         ordered: list[tuple[int, Request, int]] = []
-        # First give every request its latest boundary, then earlier ones (newest first).
+        # Latest (tail) boundary first for every request, then earlier interval
+        # boundaries ascending so shared system-prompt prefixes get cached too.
         for seq_index, request, valid in per_request:
             if valid:
                 ordered.append((seq_index, request, valid[-1]))
         for seq_index, request, valid in per_request:
-            for pos in reversed(valid[:-1]):
+            for pos in valid[:-1]:
                 ordered.append((seq_index, request, pos))
         capture_plan: dict[tuple[int, int], object] = {}
         capture_keys: dict[tuple[int, int], str] = {}
@@ -312,6 +364,13 @@ class Scheduler:
             return True, "length"
         return False, None
 
+    def _prompt_block_hashes(self, request: Request) -> list[str]:
+        """Chain hashes of the request's prompt blocks, computed once per request."""
+        if request.prompt_hashes is None:
+            assert self.prefix_cache is not None
+            request.prompt_hashes = self.prefix_cache.block_hashes(request.prompt_ids)
+        return request.prompt_hashes
+
     # ------------------------------------------------------------------ stepping
     def step(self) -> list[StepOutput]:
         # 1. Decode group: running sequences that already prefilled.
@@ -323,32 +382,47 @@ class Scheduler:
         while self.waiting and self.free_slots and budget > 0:
             request = self.waiting[0]
             prompt_len = len(request.prompt_ids)
-            match = (
-                self.prefix_cache.match(request.prompt_ids)
-                if self.prefix_cache is not None
-                else None
+            hashes = (
+                self._prompt_block_hashes(request) if self.prefix_cache is not None else None
             )
+            if self.prefix_cache is not None:
+                kv_version = self.kv_pool.version
+                state_version = self.prefix_cache.version
+                cached = request.match_cache
+                if (
+                    cached is not None
+                    and cached[0] == kv_version
+                    and cached[1] == state_version
+                ):
+                    match = cached[2]
+                    matched_evictable = cached[3]
+                else:
+                    match = self.prefix_cache.match(request.prompt_ids, hashes)
+                    matched_evictable = (
+                        self.kv_pool.count_evictable(match.block_ids)
+                        if match is not None
+                        else 0
+                    )
+                    request.match_cache = (kv_version, state_version, match, matched_evictable)
+            else:
+                match = None
+                matched_evictable = 0
             prefix_len = match.prefix_len if match is not None else 0
             new_tokens = prompt_len - prefix_len
             if new_tokens > budget:
                 break
             matched_blocks = len(match.block_ids) if match is not None else 0
             total_blocks = math.ceil(prompt_len / self.block_size)
-            matched_evictable = (
-                sum(1 for block_id in match.block_ids if self.kv_pool.is_evictable(block_id))
-                if match is not None
-                else 0
-            )
             if total_blocks - matched_blocks > self.kv_pool.num_available_blocks - matched_evictable:
                 break
             self.waiting.popleft()
             self._allocate_slot(request)
             request.prefix_len = prefix_len
             if match is not None and prefix_len > 0:
-                for block_id in match.block_ids:
-                    self.kv_pool.acquire(block_id)
+                self.kv_pool.acquire_many(match.block_ids)
                 request.block_ids = list(match.block_ids)
                 request.block_hashes = list(match.block_hashes)
+                request.registered_blocks = len(request.block_ids)
                 row = torch.tensor(request.block_ids, dtype=torch.int32, device=self.device)
                 self.block_tables[request.slot, : len(request.block_ids)] = row
                 if self.prefix_cache is not None:
@@ -360,11 +434,12 @@ class Scheduler:
             else:
                 request.block_ids = []
                 request.block_hashes = []
+                request.registered_blocks = 0
             assert self._ensure_blocks(request, prompt_len)
             if self.prefix_cache is not None:
-                prompt_hashes = self.prefix_cache.block_hashes(request.prompt_ids)
-                for block_index in range(min(len(prompt_hashes), len(request.block_hashes))):
-                    request.block_hashes[block_index] = prompt_hashes[block_index]
+                assert hashes is not None
+                for block_index in range(min(len(hashes), len(request.block_hashes))):
+                    request.block_hashes[block_index] = hashes[block_index]
                 self.prefix_cache_stats["queries"] += 1
                 self.prefix_cache_stats["prefill_tokens"] += new_tokens
             request.seq_len = prompt_len
@@ -386,14 +461,16 @@ class Scheduler:
         decode_reqs = active_decode_reqs
         if not decode_reqs and not prefill_reqs:
             return outputs
+        decode_capture_plan: dict[int, str] = (
+            self._plan_decode_captures(decode_reqs) if decode_reqs else {}
+        )
 
         # 4. Build the mixed batch: decode tokens first, then ragged prefill tokens.
         num_decode = len(decode_reqs)
         num_prefill = len(prefill_reqs)
         batch_reqs = decode_reqs + prefill_reqs
-        req_slots = torch.tensor(
-            [request.slot for request in batch_reqs], dtype=torch.int64, device=self.device
-        )
+        req_slots_list = [request.slot for request in batch_reqs]
+        req_slots = torch.tensor(req_slots_list, dtype=torch.int64, device=self.device)
         block_tables = self.block_tables[req_slots]
 
         input_ids: list[int] = [request.output_ids[-1] for request in decode_reqs]
@@ -438,6 +515,7 @@ class Scheduler:
         forward_batch = ForwardBatch(
             seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=self.device),
             req_slots=req_slots,
+            req_slots_list=req_slots_list,
             block_tables=block_tables,
             token_seq_ids=token_seq_ids_tensor,
             cu_seqlens_q=(
@@ -445,6 +523,7 @@ class Scheduler:
                 if num_prefill > 0
                 else None
             ),
+            cu_seqlens_q_list=cu_seqlens_q if num_prefill > 0 else None,
             num_decode_seqs=num_decode,
             num_prefill_seqs=num_prefill,
             prefix_lens=prefix_lens,
@@ -455,6 +534,9 @@ class Scheduler:
         if capture_plan and self.prefix_cache is not None:
             for capture_slot, buffer in capture_plan.items():
                 self.prefix_cache.commit_capture(capture_keys[capture_slot], buffer)
+        if decode_capture_plan and self.prefix_cache is not None:
+            for row, key in decode_capture_plan.items():
+                self.prefix_cache.capture_slot(key, batch_reqs[row].slot)
         tokens = self.sampler.sample(
             logits,
             [request.sampling_params for request in batch_reqs],

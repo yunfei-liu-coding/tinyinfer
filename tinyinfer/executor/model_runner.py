@@ -119,6 +119,16 @@ class ModelRunner:
         self.slot_blocks: list[list[int]] = [[] for _ in range(num_slots)]
         self.slot_seq_lens = [0] * num_slots
         self.model.bind_cache(self.kv_pool, self.gdn_pool)
+        # Prebuild the RoPE table up to max_seq_len so eager steps can skip the
+        # per-step ``positions.max().item()`` host sync.
+        self._static_rope = False
+        rotary = getattr(self.model, "rotary", None)
+        if rotary is not None:
+            try:
+                rotary.ensure_capacity(self.max_blocks * self.block_size)
+                self._static_rope = True
+            except ValueError:
+                self._static_rope = False
 
     def _ensure_blocks(self, slot: int, seq_len: int) -> None:
         needed = math.ceil(seq_len / self.block_size)
@@ -146,7 +156,7 @@ class ModelRunner:
         """Hidden-state rows holding the last token of each sequence (decode rows first)."""
         indices = list(range(forward_batch.num_decode_seqs))
         if forward_batch.num_prefill_seqs > 0:
-            cu_seqlens = forward_batch.cu_seqlens_q.tolist()
+            cu_seqlens = forward_batch.cu_seqlens_q_host()
             offset = forward_batch.num_decode_seqs
             indices.extend(
                 offset + cu_seqlens[j + 1] - 1 for j in range(forward_batch.num_prefill_seqs)
@@ -172,6 +182,7 @@ class ModelRunner:
             positions,
             forward_batch,
             pp_proxy_tensors=pp_proxy_tensors,
+            static_rope=self._static_rope,
         )
         if isinstance(hidden, PPProxyTensors):
             return hidden

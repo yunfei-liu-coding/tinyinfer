@@ -66,7 +66,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model": "qwen", "messages": [{"role": "user", "content": "用一句话介绍巴黎。"}], "max_tokens": 64, "temperature": 0}'
 ```
 
-流式请求加 `"stream": true`（SSE）。decode 默认启用 CUDA Graph（`--no-cuda-graph` 可关闭；CPU 或 `tp/pp > 1` 自动退化 eager）。前缀缓存默认启用（vLLM 风格满 block 哈希链 + 引用计数/LRU 驱逐；GDN 层按 `--prefix-cache-state-interval`（256，须为 block_size 整数倍）保存 int8 量化 state checkpoint，`--prefix-cache-max-states`（4）控制 LRU 数量；`--no-enable-prefix-caching` 可关闭）。其他参数：`--device`（`cuda:0`）、`--dtype`（`bfloat16`）、`--max-running-reqs`（8）、`--kv-cache-mb`（1024）、`--max-context-len`（32768）等。
+流式请求加 `"stream": true`（SSE）。decode 默认启用 CUDA Graph（`--no-cuda-graph` 可关闭；CPU 或 `tp/pp > 1` 自动退化 eager）。前缀缓存默认启用（vLLM 风格满 block 哈希链 + 引用计数/LRU 驱逐；GDN 层在 `--prefix-cache-state-interval`（256，须为 block_size 整数倍）整数倍边界及 prompt 末尾满 block 边界保存 state checkpoint，`--prefix-cache-state-dtype`（`int8` 量化 / `bfloat16` / `float32`）选择精度，`--prefix-cache-max-states`（4）控制 LRU 数量；无新快照边界的命中前缀走整批 ragged GDN 预填充，全注意力前缀 KV 由 `attention_prefill` 按 block table 直接读取（无 gather 拷贝）；`--no-enable-prefix-caching` 可关闭）。其他参数：`--device`（`cuda:0`）、`--dtype`（`bfloat16`）、`--max-running-reqs`（8）、`--kv-cache-mb`（1024）、`--max-context-len`（32768）等。
 
 ### Qwen4-35B-A3B 多卡文本生成
 

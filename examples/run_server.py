@@ -42,6 +42,12 @@ def parse_args() -> ServerArgs:
     )
     parser.add_argument("--prefix-cache-state-interval", type=int, default=256)
     parser.add_argument("--prefix-cache-max-states", type=int, default=4)
+    parser.add_argument(
+        "--prefix-cache-state-dtype",
+        default="int8",
+        choices=["int8", "bfloat16", "float32"],
+        help="GDN state checkpoint dtype (int8 quantized or raw bfloat16/float32)",
+    )
     ns = parser.parse_args()
     return ServerArgs(
         model_path=ns.model_path,
@@ -60,6 +66,7 @@ def parse_args() -> ServerArgs:
         enable_prefix_caching=ns.enable_prefix_caching,
         prefix_cache_state_interval=ns.prefix_cache_state_interval,
         prefix_cache_max_states=ns.prefix_cache_max_states,
+        prefix_cache_state_dtype=ns.prefix_cache_state_dtype,
     )
 
 
