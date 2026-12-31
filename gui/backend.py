@@ -427,6 +427,15 @@ def _dtype_from_name(name: str) -> torch.dtype:
     return mapping[name]
 
 
+def _empty_cuda_cache() -> None:
+    """Return unused cached blocks (e.g. pre-quantization bf16 weights) to the driver."""
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001, S110 - best-effort cleanup
+        pass
+
+
 def _create_local_model(task: str, cfg: dict[str, Any]) -> Any:
     model_path = cfg["model_path"]
     device = cfg.get("device") or "cuda:0"
@@ -612,11 +621,7 @@ class ModelManager:
                     pass
             del model
         gc.collect()
-        try:
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:  # noqa: BLE001, S110 - best-effort cleanup
-            pass
+        _empty_cuda_cache()
 
     def _unload_locked(self, task: str) -> None:
         slot = self.slots[task]
@@ -671,11 +676,13 @@ class ModelManager:
                 slot.error = f"{type(exc).__name__}: {exc}"
                 slot.model = None
                 slot.loaded = False
+                _empty_cuda_cache()
                 raise ServiceError(f"加载失败: {slot.error}", 400) from exc
             slot.model = model
             slot.loaded = True
             slot.error = None
             slot.load_seconds = round(time.time() - started, 2)
+            _empty_cuda_cache()
             slot.model_name = (
                 getattr(model, "model_name", None)
                 or cfg.get("served_model_name")

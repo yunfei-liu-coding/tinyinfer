@@ -68,7 +68,12 @@ function toast(message, type = '') {
 }
 
 async function apiJson(url, options = {}) {
-  const res = await fetch(url, options);
+  let res;
+  try {
+    res = await fetch(url, options);
+  } catch (err) {
+    throw new Error('无法连接 GUI 服务，请确认 python gui/app.py 仍在运行');
+  }
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
     try {
@@ -392,13 +397,15 @@ function renderConfigPanel(panel, taskId) {
 }
 
 async function unloadTask(taskId) {
+  const task = state.taskMap[taskId];
+  const name = (task && task.name) || taskId;
   try {
     await apiJson(`/api/tasks/${taskId}/unload`, { method: 'POST' });
     toast('已卸载 / 断开', 'ok');
     await refreshTasks();
     if (['f5_tts', 'cosyvoice2', 'qwen3_tts'].includes(taskId)) await refreshVoices();
   } catch (err) {
-    toast(`卸载失败: ${err.message || err}`, 'err');
+    toast(`卸载失败（${name}）: ${err.message || err}`, 'err');
   }
 }
 
@@ -587,6 +594,8 @@ async function sendChat() {
   } catch (err) {
     if (err && err.name === 'AbortError') {
       aborted = true;
+    } else if (err instanceof TypeError) {
+      errorMsg = '无法连接 GUI 服务，请确认 python gui/app.py 仍在运行';
     } else {
       errorMsg = (err && err.message) || String(err);
     }
@@ -868,11 +877,16 @@ async function runTts() {
   status.textContent = '合成中...';
   const started = performance.now();
   try {
-    const res = await fetch('/api/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    let res;
+    try {
+      res = await fetch('/api/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      throw new Error('无法连接 GUI 服务，请确认 python gui/app.py 仍在运行');
+    }
     if (!res.ok) {
       let detail = `${res.status} ${res.statusText}`;
       try {

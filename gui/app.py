@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
 import time
@@ -53,6 +54,7 @@ from gui.backend import (
 )
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+logger = logging.getLogger("tinyinfer.gui")
 
 
 class LoadRequest(BaseModel):
@@ -109,6 +111,7 @@ def _http_error(exc: Exception) -> HTTPException:
     if isinstance(exc, (ValueError, KeyError)):
         message = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
         return HTTPException(status_code=400, detail=str(message))
+    logger.exception("GUI request failed")
     return HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}")
 
 
