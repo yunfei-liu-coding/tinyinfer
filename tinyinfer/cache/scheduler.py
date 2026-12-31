@@ -37,8 +37,9 @@ class Request:
     seq_len: int = 0  # tokens currently stored in the KV cache
     prefilled: bool = False
     generator: torch.Generator | None = None
-    # Prefix-cache state.
+    # Prefix-cache / chunked-prefill state.
     prefix_len: int = 0  # matched cached prefix tokens skipped during prefill
+    prefill_offset: int = 0  # prompt tokens already processed (KV / GDN state ready)
     block_hashes: list[str | None] = field(default_factory=list)
     prompt_hashes: list[str] | None = None  # lazily cached chain hashes of prompt blocks
     registered_blocks: int = 0  # leading blocks already registered in the prefix cache
@@ -122,6 +123,8 @@ class Scheduler:
             if self.prefix_cache_enabled
             else None
         )
+        if self.prefix_cache is not None:
+            self.kv_pool.set_eviction_listener(self.prefix_cache.drop_state)
         self.prefix_cache_stats = {
             "queries": 0,
             "hits": 0,
@@ -153,11 +156,6 @@ class Scheduler:
         error = None
         if len(prompt) > self.max_context_len:
             error = f"prompt length {len(prompt)} exceeds max_context_len {self.max_context_len}"
-        elif len(prompt) > self.max_num_batched_tokens:
-            error = (
-                f"prompt length {len(prompt)} exceeds "
-                f"max_num_batched_tokens {self.max_num_batched_tokens}"
-            )
         elif math.ceil(len(prompt) / self.block_size) > self.kv_pool.num_blocks:
             error = "prompt does not fit in the KV cache pool"
         if error is not None:
@@ -230,7 +228,9 @@ class Scheduler:
             return
         block_size = self.block_size
         for request in requests:
-            written_len = len(request.prompt_ids) + len(request.output_ids)
+            # Tokens present in KV after this step's forward: processed prompt
+            # tokens for (partial) prefills, plus the new decode token.
+            written_len = request.seq_len + (1 if request.prefilled else 0)
             full_blocks = min(written_len // block_size, len(request.block_ids))
             start = request.registered_blocks
             if full_blocks <= start:
@@ -306,25 +306,47 @@ class Scheduler:
         per_request: list[tuple[int, Request, list[int]]] = []
         for seq_index, request in enumerate(prefill_reqs):
             positions = self.prefix_cache.capture_positions(
-                len(request.prompt_ids), request.prefix_len
+                len(request.prompt_ids), request.prefill_offset
             )
             valid = [
                 pos
                 for pos in positions
-                if pos % block_size == 0
+                if pos <= request.seq_len
+                and pos % block_size == 0
                 and pos // block_size <= len(request.block_hashes)
                 and request.block_hashes[pos // block_size - 1] is not None
             ]
             per_request.append((seq_index, request, valid))
+        # Per request: tail boundary first, then evenly spread interval boundaries
+        # (always keeping the earliest one for shared system prompts). Candidates
+        # are interleaved across requests so one long prompt cannot starve others.
+        max_states = self.prefix_cache.max_states
+        budget = max_states - 1
+        candidates: list[list[tuple[int, Request, int]]] = []
+        for seq_index, request, valid in per_request:
+            if not valid:
+                candidates.append([])
+                continue
+            intervals = valid[:-1]
+            if budget <= 0:
+                chosen: list[int] = []
+            elif len(intervals) <= budget:
+                chosen = list(intervals)
+            elif budget == 1:
+                chosen = [intervals[0]]
+            else:
+                idxs = sorted(
+                    {round(i * (len(intervals) - 1) / (budget - 1)) for i in range(budget)}
+                )
+                chosen = [intervals[j] for j in idxs]
+            candidates.append([(seq_index, request, pos) for pos in [valid[-1]] + chosen])
         ordered: list[tuple[int, Request, int]] = []
-        # Latest (tail) boundary first for every request, then earlier interval
-        # boundaries ascending so shared system-prompt prefixes get cached too.
-        for seq_index, request, valid in per_request:
-            if valid:
-                ordered.append((seq_index, request, valid[-1]))
-        for seq_index, request, valid in per_request:
-            for pos in valid[:-1]:
-                ordered.append((seq_index, request, pos))
+        depth = 0
+        while any(depth < len(cands) for cands in candidates):
+            for cands in candidates:
+                if depth < len(cands):
+                    ordered.append(cands[depth])
+            depth += 1
         capture_plan: dict[tuple[int, int], object] = {}
         capture_keys: dict[tuple[int, int], str] = {}
         planned_keys: set[str] = set()
@@ -377,8 +399,19 @@ class Scheduler:
         decode_reqs = [request for request in self.running if request.prefilled]
         budget = self.max_num_batched_tokens - len(decode_reqs)
 
-        # 2. Admit waiting requests as the prefill group (FIFO, no chunked prefill).
+        # 2. Prefill group: continue partially prefilled running requests first,
+        # then admit waiting requests FIFO; long prompts are split across steps.
         prefill_reqs: list[Request] = []
+        for request in self.running:
+            if request.prefilled or budget <= 0:
+                continue
+            remaining = len(request.prompt_ids) - request.prefill_offset
+            if remaining <= 0:
+                continue
+            chunk = min(remaining, budget)
+            request.seq_len = request.prefill_offset + chunk
+            prefill_reqs.append(request)
+            budget -= chunk
         while self.waiting and self.free_slots and budget > 0:
             request = self.waiting[0]
             prompt_len = len(request.prompt_ids)
@@ -409,8 +442,6 @@ class Scheduler:
                 matched_evictable = 0
             prefix_len = match.prefix_len if match is not None else 0
             new_tokens = prompt_len - prefix_len
-            if new_tokens > budget:
-                break
             matched_blocks = len(match.block_ids) if match is not None else 0
             total_blocks = math.ceil(prompt_len / self.block_size)
             if total_blocks - matched_blocks > self.kv_pool.num_available_blocks - matched_evictable:
@@ -442,12 +473,14 @@ class Scheduler:
                     request.block_hashes[block_index] = hashes[block_index]
                 self.prefix_cache_stats["queries"] += 1
                 self.prefix_cache_stats["prefill_tokens"] += new_tokens
-            request.seq_len = prompt_len
+            chunk = min(new_tokens, budget)
+            request.prefill_offset = prefix_len
+            request.seq_len = prefix_len + chunk
             request.prefilled = False
             request.status = RequestStatus.RUNNING
             self.running.append(request)
             prefill_reqs.append(request)
-            budget -= new_tokens
+            budget -= chunk
 
         # 3. Make sure each decode sequence has room for its new token.
         outputs: list[StepOutput] = []
@@ -479,16 +512,17 @@ class Scheduler:
         token_seq_ids: list[int] = list(range(num_decode))
         cu_seqlens_q: list[int] = [0]
         prefix_lens: list[int] | None = (
-            [request.prefix_len for request in prefill_reqs]
-            if self.prefix_cache_enabled and num_prefill > 0
+            [request.prefill_offset for request in prefill_reqs]
+            if num_prefill > 0
             else None
         )
         for j, request in enumerate(prefill_reqs):
             prompt = request.prompt_ids
-            prefix_len = request.prefix_len if self.prefix_cache_enabled else 0
-            suffix = prompt[prefix_len:]
+            start = request.prefill_offset
+            end = request.seq_len
+            suffix = prompt[start:end]
             input_ids.extend(suffix)
-            positions.extend(range(prefix_len, len(prompt)))
+            positions.extend(range(start, end))
             seq_lens.append(len(prompt))
             token_seq_ids.extend([num_decode + j] * len(suffix))
             cu_seqlens_q.append(cu_seqlens_q[-1] + len(suffix))
@@ -546,6 +580,10 @@ class Scheduler:
         # 5. Commit sampled tokens and finish completed requests.
         for request, token_id in zip(batch_reqs, tokens, strict=True):
             if request in prefill_reqs:
+                if request.seq_len < len(request.prompt_ids):
+                    # Partial prefill chunk: state is ready, no token sampled yet.
+                    request.prefill_offset = request.seq_len
+                    continue
                 request.prefilled = True
             else:
                 request.seq_len += 1

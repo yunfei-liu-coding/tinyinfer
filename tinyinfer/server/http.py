@@ -216,14 +216,6 @@ def create_app(engine: Engine) -> FastAPI:
                 status_code=400,
                 detail=f"prompt length {len(prompt_ids)} exceeds max_context_len {engine.scheduler.max_context_len}",
             )
-        if len(prompt_ids) > engine.scheduler.max_num_batched_tokens:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"prompt length {len(prompt_ids)} exceeds "
-                    f"max_num_batched_tokens {engine.scheduler.max_num_batched_tokens}"
-                ),
-            )
 
     @app.get("/health")
     async def health() -> dict[str, str]:

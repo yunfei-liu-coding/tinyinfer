@@ -124,6 +124,7 @@ class PrefixCache:
         self.quantize_state = self.state_dtype == torch.int8
         self.has_gdn = gdn_pool is not None and len(gdn_pool.layer_ids) > 0
         self._states: OrderedDict[str, StateCheckpoint] = OrderedDict()
+        self._buffer_pool: list[StateCaptureBuffer] = []
         # Bumped when the checkpoint key set changes (new capture / eviction).
         self._version = 0
 
@@ -213,6 +214,10 @@ class PrefixCache:
 
     def new_capture_buffer(self) -> StateCaptureBuffer:
         assert self.gdn_pool is not None
+        if self._buffer_pool:
+            buffer = self._buffer_pool.pop()
+            buffer.filled = [False] * len(buffer.filled)
+            return buffer
         pool = self.gdn_pool
         num_layers = pool.conv_state.shape[0]
         conv_dim = pool.conv_state.shape[2]
@@ -250,7 +255,9 @@ class PrefixCache:
             return False
         self._states[key] = buffer
         while len(self._states) > self.max_states:
-            self._states.popitem(last=False)
+            _, evicted = self._states.popitem(last=False)
+            if len(self._buffer_pool) < self.max_states:
+                self._buffer_pool.append(evicted)
         self._version += 1
         return True
 
@@ -276,6 +283,14 @@ class PrefixCache:
         buffer.filled = [True] * len(buffer.filled)
         return self.commit_capture(key, buffer)
 
+    def drop_state(self, key: str) -> None:
+        """Drop the checkpoint for ``key`` (e.g. its KV block was evicted)."""
+        state = self._states.pop(key, None)
+        if state is not None:
+            if len(self._buffer_pool) < self.max_states:
+                self._buffer_pool.append(state)
+            self._version += 1
+
     def has_state(self, key: str) -> bool:
         return key in self._states
 
@@ -288,10 +303,10 @@ class PrefixCache:
         self._states.move_to_end(key)
         pool = self.gdn_pool
         pool.conv_state[:, slot].copy_(checkpoint.conv_state)
-        rec = checkpoint.rec_state.float()
+        rec = pool.recurrent_state[:, slot]
+        rec.copy_(checkpoint.rec_state)
         if checkpoint.rec_scale is not None:
-            rec = rec * checkpoint.rec_scale
-        pool.recurrent_state[:, slot].copy_(rec)
+            rec.mul_(checkpoint.rec_scale)
         return True
 
     @property

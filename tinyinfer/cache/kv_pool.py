@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import tinyops
 import torch
@@ -49,6 +49,11 @@ class KVCachePool:
         self._cache_lru: OrderedDict[int, None] = OrderedDict()
         # Bumped on any mutation so callers can cache lookup results.
         self._version = 0
+        # Optional callback invoked with the hash of an evicted cached block.
+        self._eviction_listener: Callable[[str], None] | None = None
+
+    def set_eviction_listener(self, listener: Callable[[str], None] | None) -> None:
+        self._eviction_listener = listener
 
     @property
     def version(self) -> int:
@@ -159,6 +164,8 @@ class KVCachePool:
             del self._hash_to_block[block_hash]
         self._block_hash[block_id] = None
         self._version += 1
+        if block_hash is not None and self._eviction_listener is not None:
+            self._eviction_listener(block_hash)
 
     def layer_kv(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         index = self._layer_index[layer_id]

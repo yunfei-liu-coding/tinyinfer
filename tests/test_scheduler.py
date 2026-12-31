@@ -568,6 +568,144 @@ def test_scheduler_prefix_cache_multiturn() -> None:
     print("scheduler prefix cache multiturn ok")
 
 
+def test_scheduler_chunked_prefill() -> None:
+    block_size = 4
+    interval = 8
+    prompt = [1, 5, 9, 3, 7, 2, 11, 4, 13, 6, 10, 8, 14, 12, 15, 0, 17, 19, 21, 23]
+    hf_model = make_tiny_hf_model()
+    with tempfile.TemporaryDirectory() as tmp:
+        hf_model.save_pretrained(tmp)
+        config = ModelConfig.from_pretrained(tmp)
+        model = load_model(tmp, device=torch.device("cpu"), dtype=torch.float32)
+        model.eval()
+
+        def make_scheduler(enable: bool, budget: int, max_running: int = 2):
+            runner = ModelRunner(
+                model, config, max_seq_len=64, block_size=block_size, num_slots=max_running
+            )
+            scheduler = Scheduler(
+                runner,
+                config,
+                max_running_reqs=max_running,
+                max_num_batched_tokens=budget,
+                max_context_len=64,
+                prefix_cache=enable,
+                prefix_cache_state_interval=interval,
+                prefix_cache_max_states=8,
+            )
+            return runner, scheduler
+
+        def run_sequence(enable: bool, budget: int, specs):
+            runner, scheduler = make_scheduler(enable, budget)
+            reqs = [
+                scheduler.add_request(p, SamplingParams(max_new_tokens=n))
+                for p, n in specs
+            ]
+            _drain(scheduler)
+            assert runner.kv_pool.num_available_blocks == runner.kv_pool.num_blocks
+            assert len(scheduler.free_slots) == 2
+            return [r.output_ids for r in reqs], scheduler
+
+        # 1. Single long prompt split across steps (no prefix cache).
+        ref1, _ = run_sequence(False, 64, [(prompt, 4)])
+        out1, _ = run_sequence(False, 6, [(prompt, 4)])
+        assert out1 == ref1
+
+        # 2. Chunked prefill with prefix cache: captures across chunks feed a
+        #    later request whose prefix matches a mid-prompt interval boundary.
+        runner, sched = make_scheduler(True, 6)
+        req_a = sched.add_request(prompt, SamplingParams(max_new_tokens=4))
+        _drain(sched)
+        assert req_a.output_ids == ref1[0]
+        extra = [31, 33, 35, 37, 39]
+        prompt_b = prompt[:16] + extra
+        ref_b, _ = run_sequence(False, 64, [(prompt_b, 3)])
+        req_b = sched.add_request(prompt_b, SamplingParams(max_new_tokens=3))
+        _drain(sched)
+        assert req_b.output_ids == ref_b[0]
+        stats = sched.prefix_cache_stats
+        assert stats["hits"] == 1 and stats["matched_tokens"] == 16, stats
+        assert stats["checkpoint_hits"] == 1, stats
+        assert runner.kv_pool.num_available_blocks == runner.kv_pool.num_blocks
+
+        # 3. Chunked suffix on top of a prefix hit, mixed with a running decode.
+        prompt_c = prompt[:16] + [41, 43, 45, 47, 49, 51, 53, 55, 57, 59]
+        ref_c, _ = run_sequence(False, 64, [([2, 4, 6, 8], 6), (prompt_c, 3)])
+        runner2, sched2 = make_scheduler(True, 6)
+        req_small = sched2.add_request([2, 4, 6, 8], SamplingParams(max_new_tokens=6))
+        req_c = sched2.add_request(prompt_c, SamplingParams(max_new_tokens=3))
+        _drain(sched2)
+        assert [req_small.output_ids, req_c.output_ids] == ref_c, (
+            req_small.output_ids,
+            req_c.output_ids,
+            ref_c,
+        )
+        assert runner2.kv_pool.num_available_blocks == runner2.kv_pool.num_blocks
+        assert len(sched2.free_slots) == 2
+    print("scheduler chunked prefill ok")
+
+
+def test_scheduler_prefix_cache_policy() -> None:
+    hf_model = make_tiny_hf_model()
+    with tempfile.TemporaryDirectory() as tmp:
+        hf_model.save_pretrained(tmp)
+        config = ModelConfig.from_pretrained(tmp)
+        model = load_model(tmp, device=torch.device("cpu"), dtype=torch.float32)
+        model.eval()
+
+        # 1. Interval checkpoints spread evenly between the earliest boundary and tail.
+        runner = ModelRunner(model, config, max_seq_len=128, block_size=4, num_slots=2)
+        scheduler = Scheduler(
+            runner,
+            config,
+            max_running_reqs=2,
+            max_num_batched_tokens=128,
+            max_context_len=128,
+            prefix_cache=True,
+            prefix_cache_state_interval=4,
+            prefix_cache_max_states=4,
+        )
+        prompt = list(range(64))
+        request = scheduler.add_request(prompt, SamplingParams(max_new_tokens=1))
+        hashes = scheduler.prefix_cache.block_hashes(prompt)
+        request.block_hashes = list(hashes)
+        request.prefill_offset = 0
+        request.seq_len = len(prompt)
+        plan, keys = scheduler._plan_prefix_captures([request])
+        chosen = sorted(pos for _, pos in keys)
+        assert chosen == [4, 32, 60, 64], chosen
+        assert keys[(0, 64)] == hashes[15] and keys[(0, 4)] == hashes[0]
+        assert len(plan) == 4
+
+        # 2. Evicting a KV block also drops its GDN state checkpoint.
+        runner2 = ModelRunner(
+            model, config, max_seq_len=32, block_size=4, num_slots=2, num_blocks=6
+        )
+        scheduler2 = Scheduler(
+            runner2,
+            config,
+            max_running_reqs=2,
+            max_num_batched_tokens=32,
+            max_context_len=32,
+            prefix_cache=True,
+            prefix_cache_state_interval=4,
+            prefix_cache_max_states=4,
+        )
+        r1 = scheduler2.add_request([1, 2, 3, 4, 5, 6, 7, 8], SamplingParams(max_new_tokens=2))
+        _drain(scheduler2)
+        assert scheduler2.prefix_cache.num_states > 0
+        r2 = scheduler2.add_request(
+            list(range(1, 21)), SamplingParams(max_new_tokens=2)
+        )
+        _drain(scheduler2)
+        assert r1.output_ids and r2.output_ids
+        live_hashes = set(runner2.kv_pool._hash_to_block)
+        assert set(scheduler2.prefix_cache._states).issubset(live_hashes)
+        assert runner2.kv_pool.num_available_blocks == runner2.kv_pool.num_blocks
+        assert len(scheduler2.free_slots) == 2
+    print("scheduler prefix cache policy ok")
+
+
 def test_scheduler_real() -> None:
     _require_checkpoint()
     from transformers import AutoTokenizer
@@ -634,6 +772,8 @@ def main() -> int:
     test_scheduler_prefix_cache()
     test_scheduler_prefix_cache_batched()
     test_scheduler_prefix_cache_multiturn()
+    test_scheduler_chunked_prefill()
+    test_scheduler_prefix_cache_policy()
     if not os.path.isdir(MODEL_PATH):
         print(f"checkpoint not found: {MODEL_PATH}")
         return 1
