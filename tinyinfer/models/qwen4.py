@@ -2701,12 +2701,42 @@ class _Qwen4HybridDecodeGraph:
             torch.zeros(1, hc_hidden, dtype=dtype, device=device)
             for _ in range(self.num_layers + 1)
         ]
-        self.mlp_in_buf = [
-            torch.zeros(1, hidden, dtype=dtype, device=device) for _ in range(self.num_layers)
-        ]
-        self.hot_assign_buf = [
-            torch.zeros(top_k, hidden, dtype=dtype, device=device) for _ in range(self.num_layers)
-        ]
+        dtype_size = torch.tensor([], dtype=dtype).element_size()
+        mlp_words = (hidden * dtype_size + 3) // 4
+        hot_words = top_k * hidden  # float32
+        total_words = 2 * top_k + mlp_words + hot_words
+        self.stage_gpu = []
+        self.stage_cpu = []
+        self.mlp_in_buf = []
+        self.hot_assign_buf = []
+        self.ids_buf = []
+        self.weights_buf = []
+        self.ids_cpu_buf = []
+        self.weights_cpu_buf = []
+        self.mlp_in_cpu_buf = []
+        self.hot_assign_cpu_buf = []
+        for _ in range(self.num_layers):
+            gpu = torch.empty(total_words, dtype=torch.int32, device=device)
+            cpu = torch.empty(total_words, dtype=torch.int32, pin_memory=True)
+            self.stage_gpu.append(gpu)
+            self.stage_cpu.append(cpu)
+            # Pack the four per-layer D2H payloads into one contiguous buffer so a
+            # single pinned async copy + one stream sync replaces four blocking copies.
+            self.ids_buf.append(gpu[0:top_k].view(1, top_k))
+            self.ids_cpu_buf.append(cpu[0:top_k].view(1, top_k))
+            o = top_k
+            self.weights_buf.append(gpu[o : o + top_k].view(torch.float32).view(1, top_k))
+            self.weights_cpu_buf.append(cpu[o : o + top_k].view(torch.float32).view(1, top_k))
+            o += top_k
+            self.mlp_in_buf.append(gpu[o : o + mlp_words].view(dtype)[:hidden].view(1, hidden))
+            self.mlp_in_cpu_buf.append(cpu[o : o + mlp_words].view(dtype)[:hidden].view(1, hidden))
+            o += mlp_words
+            self.hot_assign_buf.append(
+                gpu[o : o + hot_words].view(torch.float32).view(1, top_k, hidden)
+            )
+            self.hot_assign_cpu_buf.append(
+                cpu[o : o + hot_words].view(torch.float32).view(1, top_k, hidden)
+            )
         self.routed_buf = [
             torch.zeros(1, hidden, dtype=dtype, device=device) for _ in range(self.num_layers)
         ]
@@ -2718,12 +2748,6 @@ class _Qwen4HybridDecodeGraph:
         ]
         self.normed_buf = [
             torch.zeros(1, hc_hidden, dtype=dtype, device=device) for _ in range(self.num_layers)
-        ]
-        self.ids_buf = [
-            torch.zeros(1, top_k, dtype=torch.int32, device=device) for _ in range(self.num_layers)
-        ]
-        self.weights_buf = [
-            torch.zeros(1, top_k, dtype=torch.float32, device=device) for _ in range(self.num_layers)
         ]
         self.ple_bufs: dict[int, torch.Tensor] = {}
         for layer_id, layer in enumerate(model.layers):
@@ -2781,7 +2805,7 @@ class _Qwen4HybridDecodeGraph:
         self.mlp_in_buf[layer_id].copy_(mixed_mlp)
         self.ids_buf[layer_id].copy_(ids)
         self.weights_buf[layer_id].copy_(weights)
-        self.hot_assign_buf[layer_id].copy_(hot_assign[0])
+        self.hot_assign_buf[layer_id].copy_(hot_assign)
         self.shared_buf[layer_id].copy_(shared)
         self.combined_buf[layer_id].copy_(combined)
         self.normed_buf[layer_id].copy_(normed_mlp)
@@ -2863,12 +2887,13 @@ class _Qwen4HybridDecodeGraph:
                 emb = layer.ple.prefetch_embedding(token_cpu, entry.ple)
                 self.ple_bufs[layer_id].copy_(emb)
             self.graphs_pre[layer_id].replay()
-            ids_cpu = self.ids_buf[layer_id].cpu()
-            weights_cpu = self.weights_buf[layer_id].cpu()
-            mlp_in_cpu = self.mlp_in_buf[layer_id].to("cpu")
-            hot_cpu = self.hot_assign_buf[layer_id].to("cpu", dtype=torch.float32).unsqueeze(0)
+            self.stage_cpu[layer_id].copy_(self.stage_gpu[layer_id], non_blocking=True)
+            torch.cuda.current_stream(self.device).synchronize()
             routed_cpu = layer.mlp.experts._hybrid_routed_cpu(
-                ids_cpu, weights_cpu, mlp_in_cpu, hot_cpu
+                self.ids_cpu_buf[layer_id],
+                self.weights_cpu_buf[layer_id],
+                self.mlp_in_cpu_buf[layer_id],
+                self.hot_assign_cpu_buf[layer_id],
             )
             self.pin_routed.copy_(routed_cpu)
             self.routed_buf[layer_id].copy_(self.pin_routed, non_blocking=True)
