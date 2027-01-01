@@ -1,6 +1,13 @@
-# tinyinfer
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo.svg" alt="TinyInfer logo" width="420">
+  </picture>
+</p>
 
-一个可以部署在自己电脑上的推理框架，参考 SGLang 的模块划分但大幅裁剪：支持文本、VLA、语音、OCR 与图像生成模型的推理及 OpenAI 兼容服务，全部算子来自 [tinyops](https://github.com/yunfei-liu-coding/tinyops)。
+# TinyInfer
+
+一个可以部署在自己电脑上的推理框架，参考 SGLang 的模块划分但大幅裁剪：支持文本、VLA、语音、OCR 与图像生成模型的推理及 OpenAI 兼容服务，全部算子来自 [TinyOps](https://github.com/yunfei-liu-coding/tinyops)。
 
 ## 特性
 
@@ -49,10 +56,10 @@
 
 ## 环境与安装
 
-Python ≥ 3.10、PyTorch、CUDA（tinyops 首次调用会编译 CUDA 扩展，需要 nvcc + MSVC）；依赖 `torch`、`safetensors`、`transformers`、`fastapi`、`uvicorn`、`numpy`、`python-multipart`、`httpx`（Web GUI 远程代理）。中文 TTS 前端（F5-TTS 拼音化）另需 `pypinyin`（建议 0.54.x），可选 `jieba` / `rjieba` 分词。
+Python ≥ 3.10、PyTorch、CUDA（TinyOps 首次调用会编译 CUDA 扩展，需要 nvcc + MSVC）；依赖 `torch`、`safetensors`、`transformers`、`fastapi`、`uvicorn`、`numpy`、`python-multipart`、`httpx`（Web GUI 远程代理）。中文 TTS 前端（F5-TTS 拼音化）另需 `pypinyin`（建议 0.54.x），可选 `jieba` / `rjieba` 分词。
 
 ```bash
-pip install git+https://github.com/yunfei-liu-coding/tinyops.git   # tinyops（不发布到 PyPI，从 GitHub 安装）
+pip install git+https://github.com/yunfei-liu-coding/tinyops.git   # TinyOps（不发布到 PyPI，从 GitHub 安装）
 pip install -e .
 ```
 
@@ -453,12 +460,12 @@ tinyinfer/
 模型实现、算子语义与推理流程参考了以下开源项目（仅用于语义对齐 / 数值对照，非运行时依赖）：
 
 - [SGLang](https://github.com/sgl-project/sglang)：整体模块划分与 `forward` 签名、paged KV cache / slot 映射、Qwen3.5 模型移植与 mHC（`hyperconnection` / `hc_combine_norm`）算子语义
-- [FlashInfer](https://github.com/flashinfer-ai/flashinfer)：paged KV cache 追加、`merge_state` / base-2 LSE、RMSNorm 与门控激活等 tinyops 算子语义
+- [FlashInfer](https://github.com/flashinfer-ai/flashinfer)：paged KV cache 追加、`merge_state` / base-2 LSE、RMSNorm 与门控激活等 TinyOps 算子语义
 - [vLLM](https://github.com/vllm-project/vllm)：`moe_align_block_size` MoE 分块布局、`reshape_and_cache_flash` 写入语义、AWQ 打包顺序约定
 - [AutoAWQ](https://github.com/casper-hansen/AutoAWQ)：AWQ int4 打包顺序与量化语义对照
-- [CUTLASS](https://github.com/NVIDIA/cutlass)：tinyops `linear` / `linear_w8a8` 的 int8 Tensor Core GEMM 后端
+- [CUTLASS](https://github.com/NVIDIA/cutlass)：TinyOps `linear` / `linear_w8a8` 的 int8 Tensor Core GEMM 后端
 - [seppia](https://github.com/sfumato-ai/seppia)：Qwen4 单卡 GPU 专家缓存（pinned host + GPU LRU 槽位池）、spill MoE、fill split / shared expert 重叠、DFlash2 投机解码参考与 profile 基线
-- [tinyops](https://github.com/yunfei-liu-coding/tinyops)：全部手写算子库
+- [TinyOps](https://github.com/yunfei-liu-coding/tinyops)：全部手写算子库
 - [HuggingFace transformers](https://github.com/huggingface/transformers)：Qwen3.5-4B、Qwen4Exp、Whisper-large-v3、Qwen2（CosyVoice2 LLM）、Qwen3-VL 文本塔与 PaddleOCR-VL 的参考实现与精度基准
 - [HuggingFace diffusers](https://github.com/huggingface/diffusers)：Qwen-Image-2.1 的 DiT / VAE / pipeline 参考实现
 - [openpi](https://github.com/Physical-Intelligence/openpi)（RUABench-Policy/upstream_deps/openpi）：pi0.5 VLA 模型结构、预处理管线与 JAX 参考输出；RUABench 提供 `ruabench.pi05.v1` 协议与 checkpoint
