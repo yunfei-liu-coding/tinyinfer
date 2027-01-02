@@ -380,10 +380,13 @@ def test_video_local_and_remote(client, monkeypatch):
     class _FakeVideoModel:
         model_name = "fake-video"
 
-        def generate(self, prompt, *, height, width, num_frames, seed, steps, guidance_scale, negative_prompt):
+        def generate(
+            self, prompt, *, image=None, height, width, num_frames, seed, steps, guidance_scale, negative_prompt
+        ):
             calls.append(
                 {
                     "prompt": prompt,
+                    "image": image,
                     "height": height,
                     "width": width,
                     "num_frames": num_frames,
@@ -419,6 +422,7 @@ def test_video_local_and_remote(client, monkeypatch):
     payload = response.json()
     assert calls[-1] == {
         "prompt": "a cat",
+        "image": None,
         "height": 32,
         "width": 64,
         "num_frames": 5,
@@ -442,10 +446,40 @@ def test_video_local_and_remote(client, monkeypatch):
         frame = Image.open(io.BytesIO(zf.read("frame_000.png")))
         assert frame.size == (64, 32) and frame.mode == "RGB"
 
+    # I2V: data URL first frame is decoded to PIL and forwarded to generate().
+    first_frame = Image.new("RGB", (8, 6), (10, 200, 30))
+    buffer = io.BytesIO()
+    first_frame.save(buffer, format="PNG")
+    image_data_url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    response = client.post(
+        "/api/video",
+        json={
+            "prompt": "a cat",
+            "size": "64x32",
+            "num_frames": 5,
+            "seed": 7,
+            "steps": 2,
+            "guidance_scale": 5.0,
+            "negative_prompt": "blurry",
+            "image": image_data_url,
+        },
+    )
+    assert response.status_code == 200, response.text
+    sent_image = calls[-1]["image"]
+    assert isinstance(sent_image, Image.Image)
+    assert sent_image.size == (8, 6) and sent_image.mode == "RGB"
+
     # Validation errors are readable 400s.
     assert client.post("/api/video", json={"prompt": "  "}).status_code == 400
     assert client.post("/api/video", json={"prompt": "x", "size": "100x100"}).status_code == 400
     assert client.post("/api/video", json={"prompt": "x", "size": "64x32", "num_frames": 0}).status_code == 400
+    assert (
+        client.post(
+            "/api/video",
+            json={"prompt": "x", "size": "64x32", "num_frames": 5, "image": "not-base64!!"},
+        ).status_code
+        == 400
+    )
 
     # local_video rejects empty prompts directly too.
     slot = backend.ModelManager().slots["video"]
@@ -511,7 +545,24 @@ def test_video_local_and_remote(client, monkeypatch):
     assert sent[-1][1]["size"] == "64x32" and sent[-1][1]["response_format"] == "json"
     assert sent[-1][1]["steps"] == 2 and sent[-1][1]["seed"] == 7
     assert sent[-1][1]["guidance_scale"] == 5.0 and sent[-1][1]["negative_prompt"] == "blurry"
+    assert "image" not in sent[-1][1]
     assert result["frames_zip_url"] is None
     assert result["num_frames"] == 5 and result["width"] == 64 and result["height"] == 32
     assert client.get(result["video_url"]).status_code == 200
     assert client.get(result["contact_sheet_url"]).status_code == 200
+
+    # Remote I2V forwards the first-frame image.
+    asyncio.run(
+        remote_video(
+            "http://127.0.0.1:8786",
+            prompt="a cat",
+            size="64x32",
+            num_frames=5,
+            seed=7,
+            steps=2,
+            guidance_scale=5.0,
+            negative_prompt="blurry",
+            image=image_data_url,
+        )
+    )
+    assert sent[-1][1]["image"] == image_data_url

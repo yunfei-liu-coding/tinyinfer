@@ -1,9 +1,10 @@
-"""Wan2.2 text-to-video HTTP server (``POST /v1/videos/generations``).
+"""Wan2.2 text/image-to-video HTTP server (``POST /v1/videos/generations``).
 
 Request: JSON body with ``prompt``, optional ``model``, ``size`` (``WxH``,
 both multiples of 32, e.g. ``1280x704``), ``num_frames`` (default 81),
-``steps``, ``guidance_scale``, ``negative_prompt``, ``seed`` and
-``response_format`` (``mp4`` / ``json``).
+``steps``, ``guidance_scale``, ``negative_prompt``, ``seed``, ``image``
+(optional base64 or ``data:`` URL first frame; when given the request is
+image-to-video) and ``response_format`` (``mp4`` / ``json``).
 Response: a single ``video/mp4`` (H.264, 24 fps) body for
 ``response_format="mp4"``, or ``{"created": ..., "data": [{"b64_json": <mp4
 base64>, "contact_sheet": <png base64>, "num_frames": ..., "width": ...,
@@ -12,6 +13,7 @@ base64>, "contact_sheet": <png base64>, "num_frames": ..., "width": ...,
 from __future__ import annotations
 
 import base64
+import io
 import os
 import tempfile
 import threading
@@ -42,7 +44,24 @@ class VideoGenerationRequest(BaseModel):
     guidance_scale: float | None = None
     negative_prompt: str | None = None
     seed: int | None = None
+    image: str | None = None  # base64 / data URL first frame (I2V)
     response_format: str = "mp4"
+
+
+def decode_image_b64(value: str) -> Image.Image:
+    """Decode a base64 (or ``data:`` URL) image into an RGB PIL image."""
+    text = value.strip()
+    if text.startswith("data:") and "," in text:
+        text = text.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(text)
+    except Exception as exc:
+        raise ValueError(f"image base64 decode failed: {exc}") from exc
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            return img.convert("RGB")
+    except Exception as exc:
+        raise ValueError(f"cannot parse image: {exc}") from exc
 
 
 def encode_mp4(frames: list[Image.Image], *, fps: int = VIDEO_FPS) -> bytes:
@@ -153,11 +172,18 @@ def create_video_app(synthesizer: Any) -> FastAPI:
             height, width = parse_size(body.size)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        image = None
+        if body.image is not None:
+            try:
+                image = decode_image_b64(body.image)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         synthesizer = request.app.state.synthesizer
         try:
             with request.app.state.lock:
                 frames = synthesizer.generate(
                     body.prompt,
+                    image=image,
                     height=height,
                     width=width,
                     num_frames=body.num_frames,

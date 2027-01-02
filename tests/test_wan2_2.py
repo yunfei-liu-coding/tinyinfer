@@ -185,10 +185,10 @@ def _tiny_umt5(seed: int = 0, dtype: torch.dtype = torch.float32):
 
 
 def _tiny_vae(seed: int = 0, dtype: torch.dtype = torch.float32):
-    from tinyinfer.models.wan_vae import WanVAEConfig, WanVAEDecoder
+    from tinyinfer.models.wan_vae import WanVAE, WanVAEConfig
 
     torch.manual_seed(seed)
-    model = WanVAEDecoder(WanVAEConfig.from_dict(TINY_VAE), dtype=dtype)
+    model = WanVAE(WanVAEConfig.from_dict(TINY_VAE), dtype=dtype)
     _init_tiny_weights(model)
     model.eval()
     return model
@@ -422,10 +422,7 @@ def test_wan_vae_tiny_matches_diffusers() -> None:
         scale_factor_spatial=TINY_VAE["scale_factor_spatial"],
         scale_factor_temporal=TINY_VAE["scale_factor_temporal"],
     ).eval()
-    missing, unexpected = ref.load_state_dict(ours.state_dict(), strict=False)
-    assert not unexpected
-    assert all(name.startswith(("encoder.", "quant_conv.")) for name in missing)
-    assert any(name.startswith("encoder.") for name in missing)
+    ref.load_state_dict(ours.state_dict(), strict=True)
 
     for frames in (1, 2, 3):
         torch.manual_seed(frames)
@@ -435,6 +432,16 @@ def test_wan_vae_tiny_matches_diffusers() -> None:
             our_out = ours.decode(z)
         assert our_out.shape == ref_out.shape == (1, 3, 2 * frames - 1, 16, 16)
         torch.testing.assert_close(our_out, ref_out, atol=2e-4, rtol=2e-4)
+
+    # Encoder: T=1 (I2V condition) and multi-chunk T=5.
+    for frames in (1, 5):
+        torch.manual_seed(10 + frames)
+        x = torch.randn(1, 3, frames, 16, 24).clamp(-1.0, 1.0)
+        with torch.no_grad():
+            ref_enc = ref.encode(x, return_dict=False)[0].mode()
+            our_enc = ours.encode(x)
+        assert our_enc.shape == ref_enc.shape == (1, TINY_VAE["z_dim"], (frames - 1) // 2 + 1, 4, 6)
+        torch.testing.assert_close(our_enc, ref_enc, atol=2e-4, rtol=2e-4)
 
 
 def test_unipc_scheduler_matches_diffusers() -> None:
@@ -529,8 +536,6 @@ def _build_tiny_source(root: Path) -> None:
     )
     vae = _tiny_vae(seed=0)
     vae_state = {k: v.to(torch.bfloat16) for k, v in vae.state_dict().items()}
-    vae_state["encoder.conv_in.weight"] = torch.zeros(4, 4, dtype=torch.bfloat16)
-    vae_state["quant_conv.weight"] = torch.zeros(4, 4, dtype=torch.bfloat16)
     save_file(vae_state, str(root / "vae" / "diffusion_pytorch_model.safetensors"))
 
 
@@ -597,10 +602,13 @@ def test_convert_tiny_checkpoint(tiny_converted: Path, tiny_converted_w8a8: Path
     assert "encoder.embed_tokens.weight" not in text_keys
 
     vae_keys = keys(str(tiny_converted / "vae"))
+    assert vae_keys["encoder.conv_in.weight"] == "BF16"
+    assert vae_keys["encoder.conv_out.weight"] == "BF16"
+    assert vae_keys["encoder.down_blocks.0.downsampler.time_conv.weight"] == "BF16"
+    assert vae_keys["quant_conv.weight"] == "BF16"
     assert vae_keys["post_quant_conv.weight"] == "BF16"
     assert vae_keys["decoder.conv_in.weight"] == "BF16"
     assert vae_keys["decoder.mid_block.attentions.0.to_qkv.weight"] == "BF16"
-    assert not any(k.startswith(("encoder.", "quant_conv.")) for k in vae_keys)
 
     w8a8_dit = keys(str(tiny_converted_w8a8 / "transformer"))
     assert w8a8_dit["blocks.0.attn1.to_q.weight"] == "I8"
@@ -723,6 +731,43 @@ def test_synthesizer_tiny_generate(tiny_converted: Path) -> None:
     with pytest.raises(ValueError):
         synth.sample_latents(embeds, 16, 16, 5, steps=1, guidance_scale=2.0)
 
+    # I2V: first-frame image conditioning (resized to the output size).
+    from PIL import Image
+
+    image = Image.new("RGB", (24, 12), (200, 120, 40))
+    frames_i2v = synth.generate(
+        "a tiny cat", image=image, height=16, width=16, num_frames=5, seed=7, steps=2
+    )
+    assert len(frames_i2v) == 5
+    for frame in frames_i2v:
+        assert frame.size == (16, 16) and frame.mode == "RGB"
+    again_i2v = synth.generate(
+        "a tiny cat", image=image, height=16, width=16, num_frames=5, seed=7, steps=2
+    )
+    assert [f.tobytes() for f in frames_i2v] == [f.tobytes() for f in again_i2v]
+    assert [f.tobytes() for f in frames_i2v] != [f.tobytes() for f in frames]
+    # RGBA / non-RGB inputs are converted, and latent frame 0 is pinned to the condition.
+    condition = synth.encode_image_condition(image.convert("L"), 16, 16)
+    assert condition.shape == (1, TINY_LATENT_CHANNELS, 1, 4, 4)
+    i2v_lat, _ = synth.sample_latents(
+        embeds,
+        16,
+        16,
+        5,
+        steps=1,
+        latents=torch.zeros(1, TINY_LATENT_CHANNELS, 3, 4, 4),
+        guidance_scale=1.0,
+        condition=condition,
+    )
+    torch.testing.assert_close(i2v_lat[:, :, 0], condition[:, :, 0], atol=0.0, rtol=0.0)
+    with pytest.raises(ValueError):
+        synth.sample_latents(
+            embeds, 16, 16, 5, steps=1, guidance_scale=1.0,
+            condition=torch.zeros(1, TINY_LATENT_CHANNELS, 2, 4, 4),
+        )
+    with pytest.raises(TypeError):
+        synth.generate("a tiny cat", image="not-an-image", height=16, width=16, num_frames=5, steps=1)  # type: ignore[arg-type]
+
     for kwargs in (
         {"height": 0, "width": 16},
         {"height": 16, "width": -8},
@@ -807,9 +852,7 @@ def test_synthesizer_tiny_matches_diffusers_reference(tiny_converted: Path) -> N
         scale_factor_spatial=TINY_VAE["scale_factor_spatial"],
         scale_factor_temporal=TINY_VAE["scale_factor_temporal"],
     ).eval()
-    missing, unexpected = hf_vae.load_state_dict(synth.vae.state_dict(), strict=False)
-    assert not unexpected
-    assert all(name.startswith(("encoder.", "quant_conv.")) for name in missing)
+    hf_vae.load_state_dict(synth.vae.state_dict(), strict=True)
 
     # Reference denoising loop.
     steps, guidance = 3, 2.0
@@ -859,6 +902,68 @@ def test_synthesizer_tiny_matches_diffusers_reference(tiny_converted: Path) -> N
     for frame, ref_frame in zip(our_frames, ref_frames):
         ours_np = np.asarray(frame)
         assert int(np.abs(ours_np.astype(int) - ref_frame.astype(int)).max()) <= 1
+
+    # ---- I2V: first-frame condition + masked denoising loop.
+    from PIL import Image
+
+    torch.manual_seed(21)
+    pixels = torch.randint(0, 256, (16, 16, 3), dtype=torch.uint8).numpy()
+    image = Image.fromarray(pixels, mode="RGB")
+    image_tensor = torch.from_numpy(pixels.astype("float32") / 255.0).permute(2, 0, 1)
+    image_tensor = (image_tensor * 2.0 - 1.0).unsqueeze(0).unsqueeze(2)
+    with torch.no_grad():
+        ref_condition = hf_vae.encode(image_tensor, return_dict=False)[0].mode()
+    ref_condition = (ref_condition - mean) / std
+    our_condition = synth.encode_image_condition(image, height, width)
+    assert our_condition.shape == ref_condition.shape == (1, TINY_LATENT_CHANNELS, 1, 4, 4)
+    torch.testing.assert_close(our_condition, ref_condition, atol=2e-4, rtol=2e-4)
+
+    ref_sched_i2v = diffusers.UniPCMultistepScheduler(**raw_sched)
+    ref_sched_i2v.set_timesteps(steps, device="cpu")
+    ref_sched_i2v.set_begin_index(0)
+    ref_lat = latents.clone()
+    mask = torch.ones(1, 1, 3, 4, 4)
+    mask[:, :, 0] = 0
+    p_t, p_h, p_w = TINY_DIT["patch_size"]
+    for t in ref_sched_i2v.timesteps:
+        model_input = (1 - mask) * ref_condition + mask * ref_lat
+        temp_ts = (mask[0][0][:, ::p_h, ::p_w] * t).flatten()
+        timestep = temp_ts.unsqueeze(0)
+        with torch.no_grad():
+            pos = hf_dit(model_input.to(torch.float32), timestep, our_embeds, return_dict=False)[0].float()
+            neg = hf_dit(model_input.to(torch.float32), timestep, neg_embeds, return_dict=False)[0].float()
+        noise_pred = neg + guidance * (pos - neg)
+        ref_lat = ref_sched_i2v.step(noise_pred, t, ref_lat, return_dict=False)[0]
+    ref_lat = (1 - mask) * ref_condition + mask * ref_lat
+
+    our_i2v_lat, _ = synth.sample_latents(
+        our_embeds,
+        height,
+        width,
+        num_frames,
+        steps=steps,
+        seed=5,
+        negative_prompt_embeds=neg_embeds,
+        guidance_scale=guidance,
+        condition=our_condition,
+    )
+    torch.testing.assert_close(our_i2v_lat, ref_lat, atol=2e-4, rtol=2e-4)
+    torch.testing.assert_close(our_i2v_lat[:, :, 0], our_condition[:, :, 0], atol=0.0, rtol=0.0)
+
+    our_i2v_frames = synth.generate(
+        prompt,
+        image=image,
+        height=height,
+        width=width,
+        num_frames=num_frames,
+        seed=5,
+        steps=steps,
+        guidance_scale=guidance,
+        negative_prompt=negative,
+    )
+    assert [f.tobytes() for f in our_i2v_frames] == [
+        f.tobytes() for f in synth.decode_latents(our_i2v_lat)
+    ]
 
 
 def test_synthesizer_tiny_w8a8(tiny_converted: Path, tiny_converted_w8a8: Path) -> None:
@@ -973,6 +1078,49 @@ def test_video_http_tiny(tiny_converted: Path) -> None:
         ).json()["data"][0]
         assert stepped["b64_json"] != item["b64_json"]
 
+        # I2V: base64 / data URL first frame is accepted and changes the output.
+        first_frame = Image.new("RGB", (32, 32), (200, 100, 40))
+        buffer = io.BytesIO()
+        first_frame.save(buffer, format="PNG")
+        raw_b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
+        i2v = client.post(
+            "/v1/videos/generations",
+            json={
+                "prompt": "a tiny cat",
+                "size": "32x32",
+                "num_frames": 5,
+                "steps": 2,
+                "seed": 3,
+                "image": f"data:image/png;base64,{raw_b64}",
+                "response_format": "json",
+            },
+        )
+        assert i2v.status_code == 200, i2v.text
+        i2v_item = i2v.json()["data"][0]
+        assert i2v_item["num_frames"] == 5 and i2v_item["width"] == 32 and i2v_item["height"] == 32
+        assert i2v_item["b64_json"] != item["b64_json"]
+        raw_i2v = client.post(
+            "/v1/videos/generations",
+            json={
+                "prompt": "a tiny cat",
+                "size": "32x32",
+                "num_frames": 5,
+                "steps": 2,
+                "seed": 3,
+                "image": raw_b64,
+                "response_format": "json",
+            },
+        )
+        assert raw_i2v.status_code == 200, raw_i2v.text
+        assert raw_i2v.json()["data"][0]["b64_json"] == i2v_item["b64_json"]
+        assert (
+            client.post(
+                "/v1/videos/generations",
+                json={"prompt": "x", "size": "32x32", "num_frames": 5, "steps": 1, "image": "not-base64!!"},
+            ).status_code
+            == 400
+        )
+
         assert client.post("/v1/videos/generations", json={"prompt": "   "}).status_code == 400
         assert client.post("/v1/videos/generations", json={"prompt": "x", "size": "100x100"}).status_code == 400
         assert client.post("/v1/videos/generations", json={"prompt": "x", "num_frames": 0}).status_code == 400
@@ -1000,21 +1148,20 @@ def test_wan_real_vae_matches_diffusers() -> None:
     diffusers = pytest.importorskip("diffusers")
     from safetensors import safe_open
 
-    from tinyinfer.models.wan_vae import WanVAEConfig, WanVAEDecoder
+    from tinyinfer.models.wan_vae import WanVAE, WanVAEConfig
 
     raw = Path(WAN22_RAW_PATH)
     raw_cfg = json.loads((raw / "vae" / "config.json").read_text(encoding="utf-8"))
     cfg = WanVAEConfig.from_dict(raw_cfg)
     device = _best_cuda_device()[0] if torch.cuda.is_available() else "cpu"
     dtype = torch.bfloat16 if device != "cpu" else torch.float32
-    ours = WanVAEDecoder(cfg, dtype=dtype, device=device).eval()
+    ours = WanVAE(cfg, dtype=dtype, device=device).eval()
     weights = []
     with safe_open(
         str(raw / "vae" / "diffusion_pytorch_model.safetensors"), framework="pt", device="cpu"
     ) as f:
         for name in f.keys():  # noqa: SIM118
-            if name.startswith(("decoder.", "post_quant_conv.")):
-                weights.append((name, f.get_tensor(name).to(dtype)))
+            weights.append((name, f.get_tensor(name).to(dtype)))
     ours.load_weights(weights)
 
     ref = diffusers.AutoencoderKLWan.from_pretrained(
@@ -1027,6 +1174,15 @@ def test_wan_real_vae_matches_diffusers() -> None:
         our_out = ours.decode(z.to(dtype)).float()
     assert our_out.shape == ref_out.shape == (1, 3, 9, 128, 128)
     assert _cosine(our_out, ref_out) > 0.999
+
+    # Encoder (first-frame condition, T=1).
+    torch.manual_seed(1)
+    x = torch.randn(1, 3, 1, 64, 64, device=device, dtype=torch.float32).clamp(-1.0, 1.0)
+    with torch.no_grad():
+        ref_enc = ref.encode(x, return_dict=False)[0].mode()
+        our_enc = ours.encode(x.to(dtype)).float()
+    assert our_enc.shape == ref_enc.shape == (1, cfg.z_dim, 1, 4, 4)
+    assert _cosine(our_enc, ref_enc) > 0.999
     del ref, ours
     _release_cuda()
 
@@ -1174,5 +1330,46 @@ def test_wan_real_synthesizer_generate() -> None:
     assert len(frames) == 5
     for frame in frames:
         assert frame.size == (256, 256) and frame.mode == "RGB"
+    del synth
+    _release_cuda()
+
+
+def test_wan_real_synthesizer_i2v() -> None:
+    _require_converted_checkpoint()
+    if not torch.cuda.is_available():
+        pytest.skip("real Wan2.2 generation needs a CUDA GPU")
+    import numpy as np
+    from PIL import Image
+
+    from tinyinfer.video.wan2_2_synthesizer import Wan22Synthesizer
+
+    device, _ = _best_cuda_device()
+    synth = Wan22Synthesizer(WAN22_MODEL_PATH, device=device)
+    # Smooth gradient first frame; latent frame 0 is pinned to the condition,
+    # so decoded frame 0 reconstructs the (resized) input image.
+    ramp = np.linspace(0, 255, 256, dtype=np.float32)
+    pixels = np.stack(
+        [np.tile(ramp, (256, 1)), np.tile(ramp[:, None], (1, 256)), np.full((256, 256), 128.0)],
+        axis=-1,
+    ).astype(np.uint8)
+    image = Image.fromarray(pixels, mode="RGB")
+    frames = synth.generate(
+        "The camera slowly pans to the right.",
+        image=image,
+        height=256,
+        width=256,
+        num_frames=5,
+        steps=2,
+        seed=0,
+        guidance_scale=5.0,
+        negative_prompt="",
+    )
+    assert len(frames) == 5
+    for frame in frames:
+        assert frame.size == (256, 256) and frame.mode == "RGB"
+    ref = np.asarray(image.resize((256, 256), resample=Image.Resampling.LANCZOS), dtype=np.float32)
+    first = np.asarray(frames[0], dtype=np.float32)
+    diff = float(np.abs(first - ref).mean())
+    assert diff < 12.0, f"I2V first frame deviates from input (mean abs diff {diff:.2f}/255)"
     del synth
     _release_cuda()

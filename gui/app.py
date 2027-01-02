@@ -109,6 +109,7 @@ class VideoRequest(BaseModel):
     seed: int | None = None
     guidance_scale: float | None = None
     negative_prompt: str | None = None
+    image: str | None = None
 
 
 class Pi05Request(BaseModel):
@@ -449,6 +450,7 @@ def create_gui_app(manager: ModelManager | None = None) -> FastAPI:
             steps=request.steps,
             guidance_scale=request.guidance_scale,
             negative_prompt=request.negative_prompt,
+            image=request.image,
         )
         try:
             kind, slot = mgr.route("video")

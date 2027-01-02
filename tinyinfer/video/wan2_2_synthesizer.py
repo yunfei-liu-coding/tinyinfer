@@ -1,16 +1,21 @@
-"""Wan2.2-TI2V-5B text-to-video pipeline (W8A8 DiT + W8A8 UMT5 + bf16 VAE).
+"""Wan2.2-TI2V-5B text/image-to-video pipeline (W8A8 DiT + W8A8 UMT5 + bf16 VAE).
 
-Follows diffusers' ``WanPipeline`` text-to-video path for the 5B TI2V model
-(``expand_timesteps=True``):
+Follows diffusers' ``WanPipeline`` / ``WanImageToVideoPipeline`` paths for the
+5B TI2V model (``expand_timesteps=True``):
 
 1. prompt cleaning (ftfy + html.unescape + whitespace) and T5 tokenization
    (``</s>`` appended, truncated to 511 tokens + EOS);
 2. text encoder: UMT5-XXL encoder on the real (unpadded) tokens -> last hidden
    states zero-padded to ``max_sequence_length=512``;
-3. 50-step UniPC multistep denoising (flow sigmas with ``flow_shift=5``):
+3. image-to-video: the first frame is resized to the output size (PIL LANCZOS),
+   normalized to [-1, 1], encoded by the 3-D causal VAE encoder to the posterior
+   mean and normalized to ``(z - latents_mean) / latents_std``; latent frame 0 is
+   pinned to that condition through ``first_frame_mask`` and gets timestep 0
+   in the per-token timestep vector;
+4. 50-step UniPC multistep denoising (flow sigmas with ``flow_shift=5``):
    each step calls the 3-D DiT with a per-token timestep ``(B, num_tokens)``
    (``expand_timesteps``), CFG ``neg + g * (pos - neg)`` for ``g > 1``;
-4. latents ``(1, 48, T, H/16, W/16)`` -> ``latents / (1/std) + mean`` -> 3-D
+5. latents ``(1, 48, T, H/16, W/16)`` -> ``latents / (1/std) + mean`` -> 3-D
    causal VAE decoder (bf16, frame-by-frame with feature cache) -> RGB frames.
 
 Memory strategy: the int8 UMT5 (~6.7 GiB) and int8 DiT (~5.1 GiB) live in CPU
@@ -24,6 +29,7 @@ import json
 import os
 import re
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -32,7 +38,7 @@ from tokenizers import Tokenizer
 from ..models.qwen3_vl import normalize_quantization
 from ..models.umt5 import UMT5Config, UMT5EncoderModel
 from ..models.wan2_2 import Wan22Transformer, Wan22TransformerConfig
-from ..models.wan_vae import WanVAEConfig, WanVAEDecoder
+from ..models.wan_vae import WanVAE, WanVAEConfig
 from ..sampling.unipc import UniPCConfig, UniPCMultistepScheduler
 from ..utils.weights import iter_safetensors
 
@@ -138,7 +144,7 @@ class Wan22Synthesizer:
         self.transformer.eval()
 
         vae_cfg = WanVAEConfig.from_dict(self.config["vae"])
-        self.vae = WanVAEDecoder(vae_cfg, dtype=dtype, device="cpu")
+        self.vae = WanVAE(vae_cfg, dtype=dtype, device="cpu")
         self.vae.load_weights(
             iter_safetensors(os.path.join(model_path, self.config.get("vae_dir", "vae")))
         )
@@ -188,6 +194,10 @@ class Wan22Synthesizer:
         std = torch.tensor(vae_cfg.latents_std, dtype=dtype)
         self._latents_mean = mean.view(1, -1, 1, 1, 1).to(self.device)
         self._latents_inv_std = (1.0 / std).view(1, -1, 1, 1, 1).to(self.device)
+        mean_f32 = torch.tensor(vae_cfg.latents_mean, dtype=torch.float32)
+        std_f32 = torch.tensor(vae_cfg.latents_std, dtype=torch.float32)
+        self._latents_mean_f32 = mean_f32.view(1, -1, 1, 1, 1).to(self.device)
+        self._latents_inv_std_f32 = (1.0 / std_f32).view(1, -1, 1, 1, 1).to(self.device)
 
         self.scheduler_config = UniPCConfig.from_dict(
             self.config.get("scheduler", {"flow_shift": self.config.get("flow_shift", 5.0)})
@@ -310,6 +320,21 @@ class Wan22Synthesizer:
         return noise.to(self.device)
 
     @torch.no_grad()
+    def encode_image_condition(self, image: Image.Image, height: int, width: int) -> torch.Tensor:
+        """First-frame image -> normalized latent condition ``(1, C, 1, H/16, W/16)`` in fp32."""
+        if not isinstance(image, Image.Image):
+            raise TypeError("image must be a PIL.Image.Image")
+        height, width = self._normalize_size(height, width)
+        if image.mode != "RGB":
+            image = image.convert("RGB")
+        resized = image.resize((width, height), resample=Image.Resampling.LANCZOS)
+        array = np.asarray(resized, dtype=np.float32) / 255.0
+        tensor = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0).unsqueeze(2)
+        tensor = (tensor * 2.0 - 1.0).to(device=self.device, dtype=self.vae.dtype)
+        latent = self.vae.encode(tensor).to(dtype=torch.float32)
+        return (latent - self._latents_mean_f32) * self._latents_inv_std_f32
+
+    @torch.no_grad()
     def sample_latents(
         self,
         prompt_embeds: torch.Tensor,
@@ -322,8 +347,14 @@ class Wan22Synthesizer:
         latents: torch.Tensor | None = None,
         negative_prompt_embeds: torch.Tensor | None = None,
         guidance_scale: float | None = None,
+        condition: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[int, int, int]]:
-        """Denoise latents ``(1, C, T, H/16, W/16)`` in fp32 with UniPC."""
+        """Denoise latents ``(1, C, T, H/16, W/16)`` in fp32 with UniPC.
+
+        ``condition`` is the normalized first-frame latent condition
+        ``(1, C, 1, H/16, W/16)`` for image-to-video; when given, latent frame 0
+        is pinned to it and receives timestep 0 in the per-token timestep.
+        """
         height, width = self._normalize_size(height, width)
         num_frames = self._normalize_frames(num_frames)
         temporal = self.vae_scale_factor_temporal
@@ -345,6 +376,21 @@ class Wan22Synthesizer:
                 raise ValueError(
                     f"latents have shape {tuple(latents.shape)}, expected {expected}"
                 )
+        first_frame_mask = None
+        if condition is not None:
+            condition = condition.to(device=self.device, dtype=torch.float32)
+            if condition.ndim == 4:
+                condition = condition.unsqueeze(0)
+            expected_condition = (1, self.latent_channels, 1, h_lat, w_lat)
+            if tuple(condition.shape) != expected_condition:
+                raise ValueError(
+                    f"condition latents have shape {tuple(condition.shape)}, "
+                    f"expected {expected_condition}"
+                )
+            first_frame_mask = torch.ones(
+                (1, 1, t_lat, h_lat, w_lat), dtype=torch.float32, device=self.device
+            )
+            first_frame_mask[:, :, 0] = 0
         num_steps = self._resolve_steps(steps)
         g = self.guidance_scale if guidance_scale is None else float(guidance_scale)
         apply_cfg = g > 1.0
@@ -363,10 +409,16 @@ class Wan22Synthesizer:
             self.transformer.to(self.device)
         try:
             for t in scheduler.timesteps:
-                latent_model_input = latents.to(self.dtype)
-                temp_ts = torch.full(
-                    (seq_len,), float(t), dtype=torch.float32, device=self.device
-                )
+                if condition is not None:
+                    latent_model_input = (
+                        (1 - first_frame_mask) * condition + first_frame_mask * latents
+                    ).to(self.dtype)
+                    temp_ts = (first_frame_mask[0][0][:, ::p_h, ::p_w] * float(t)).flatten()
+                else:
+                    latent_model_input = latents.to(self.dtype)
+                    temp_ts = torch.full(
+                        (seq_len,), float(t), dtype=torch.float32, device=self.device
+                    )
                 timestep = temp_ts.unsqueeze(0).expand(latents.shape[0], -1)
                 pos = self.transformer(latent_model_input, timestep, prompt_embeds).float()
                 if apply_cfg:
@@ -380,6 +432,8 @@ class Wan22Synthesizer:
         finally:
             if self.offload:
                 self.transformer.to("cpu")
+        if condition is not None:
+            latents = (1 - first_frame_mask) * condition + first_frame_mask * latents
         return latents, latent_shape
 
     @torch.no_grad()
@@ -402,6 +456,7 @@ class Wan22Synthesizer:
         self,
         prompt: str,
         *,
+        image: Image.Image | None = None,
         height: int | None = None,
         width: int | None = None,
         num_frames: int | None = None,
@@ -411,9 +466,11 @@ class Wan22Synthesizer:
         negative_prompt: str | None = None,
         latents: torch.Tensor | None = None,
     ) -> list[Image.Image]:
-        """Generate a video for ``prompt`` and return its RGB frames."""
+        """Generate a video for ``prompt`` (optionally from a first-frame ``image``)."""
         if not isinstance(prompt, str):
             raise TypeError("prompt must be a string")
+        if image is not None and not isinstance(image, Image.Image):
+            raise TypeError("image must be a PIL.Image.Image or None")
         height = self.default_height if height is None else int(height)
         width = self.default_width if width is None else int(width)
         num_frames = self.default_num_frames if num_frames is None else int(num_frames)
@@ -421,6 +478,9 @@ class Wan22Synthesizer:
         num_frames = self._normalize_frames(num_frames)
         num_steps = self._resolve_steps(steps)
         g = self.guidance_scale if guidance_scale is None else float(guidance_scale)
+        condition = None
+        if image is not None:
+            condition = self.encode_image_condition(image, height, width)
         prompt_embeds = self.encode_prompt(prompt)
         negative_prompt_embeds = None
         if g > 1.0:
@@ -438,5 +498,6 @@ class Wan22Synthesizer:
             latents=latents,
             negative_prompt_embeds=negative_prompt_embeds,
             guidance_scale=g,
+            condition=condition,
         )
         return self.decode_latents(final_latents)

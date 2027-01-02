@@ -345,7 +345,7 @@ def _build_task_specs() -> list[dict[str, Any]]:
             "id": "video",
             "name": "视频生成",
             "category": "video",
-            "description": "Wan2.2-TI2V-5B 文生视频（W8A8 UMT5 + W8A8 DiT + bf16 VAE，MP4 24fps）",
+            "description": "Wan2.2-TI2V-5B 文生 / 首帧图生视频（W8A8 UMT5 + W8A8 DiT + bf16 VAE，MP4 24fps）",
             "remote_url": "http://127.0.0.1:8786",
             "remote_health": "/health",
             "fields": _video_fields(),
@@ -1045,18 +1045,21 @@ def local_video(
     steps: int | None,
     guidance_scale: float | None,
     negative_prompt: str | None,
+    image: str | None = None,
 ) -> dict[str, Any]:
     from tinyinfer.server.image_http import parse_size
-    from tinyinfer.server.video_http import build_contact_sheet, encode_mp4
+    from tinyinfer.server.video_http import build_contact_sheet, decode_image_b64, encode_mp4
 
     if not prompt.strip():
         raise ValueError("提示词不能为空")
     if int(num_frames) < 1:
         raise ValueError("帧数需要 >= 1")
     height, width = parse_size(size)
+    first_frame = decode_image_b64(image) if image else None
     with slot.lock:
         frames = slot.model.generate(
             prompt,
+            image=first_frame,
             height=height,
             width=width,
             num_frames=int(num_frames),
@@ -1268,6 +1271,7 @@ async def remote_video(
     steps: int | None,
     guidance_scale: float | None,
     negative_prompt: str | None,
+    image: str | None = None,
 ) -> dict[str, Any]:
     if not prompt.strip():
         raise ValueError("提示词不能为空")
@@ -1286,6 +1290,8 @@ async def remote_video(
         body["guidance_scale"] = float(guidance_scale)
     if negative_prompt:
         body["negative_prompt"] = negative_prompt
+    if image:
+        body["image"] = image
     try:
         async with httpx.AsyncClient(timeout=3600.0) as client:
             resp = await client.post(f"{base_url}/v1/videos/generations", json=body)

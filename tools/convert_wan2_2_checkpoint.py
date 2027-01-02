@@ -6,7 +6,7 @@ directory:
 * ``model_index.json``              ``WanPipeline`` defaults (``expand_timesteps``)
 * ``transformer/``                  ``WanTransformer3DModel`` shards (fp32, ~20 GiB)
 * ``text_encoder/``                 ``UMT5EncoderModel`` shards (bf16, ~11 GiB)
-* ``vae/``                          ``AutoencoderKLWan`` (decoder kept)
+* ``vae/``                          ``AutoencoderKLWan`` (full encoder + decoder kept)
 * ``tokenizer/``                    T5 tokenizer files
 * ``scheduler/``                    ``UniPCMultistepScheduler`` config (flow sigmas)
 
@@ -14,8 +14,7 @@ Output (``--output``):
 
 * ``transformer/model.safetensors``  DiT weights, names unchanged
 * ``text_encoder/model.safetensors`` UMT5 encoder weights, names unchanged
-* ``vae/model.safetensors``          decoder + ``post_quant_conv`` only
-  (encoder / ``quant_conv`` dropped)
+* ``vae/model.safetensors``          encoder + ``quant_conv`` + ``post_quant_conv`` + decoder
 * ``tokenizer/``                     tokenizer files copied
 * ``config.json``                    tinyinfer config (``model_type=wan2_2``)
 
@@ -258,15 +257,30 @@ def convert_vae(source_dir: str, output_dir: str) -> tuple[dict, int]:
         )
     if len(cfg.latents_mean) != cfg.z_dim or len(cfg.latents_std) != cfg.z_dim:
         raise ValueError(f"VAE latents_mean/latents_std must have z_dim={cfg.z_dim} entries")
+    if cfg.in_channels % (patch_size * patch_size) != 0 or cfg.in_channels // (
+        patch_size * patch_size
+    ) != 3:
+        raise ValueError(
+            f"unsupported VAE in_channels={cfg.in_channels} with patch_size={patch_size} "
+            "(expected 3 RGB channels before patchify)"
+        )
     tensors: dict[str, torch.Tensor] = {}
     count = 0
     for name, tensor in _iter_source(component):
-        if not name.startswith(("decoder.", "post_quant_conv.")):
-            continue  # encoder / quant_conv
+        if not name.startswith(("encoder.", "quant_conv.", "decoder.", "post_quant_conv.")):
+            continue
         tensors[name] = tensor.to(torch.bfloat16).contiguous()
         count += 1
-    if "post_quant_conv.weight" not in tensors or "decoder.conv_in.weight" not in tensors:
-        raise ValueError(f"VAE decoder weights not found under {component}")
+    required = (
+        "encoder.conv_in.weight",
+        "encoder.conv_out.weight",
+        "quant_conv.weight",
+        "post_quant_conv.weight",
+        "decoder.conv_in.weight",
+    )
+    missing = [name for name in required if name not in tensors]
+    if missing:
+        raise ValueError(f"VAE weights not found under {component}: {missing}")
     out = os.path.join(output_dir, "vae")
     os.makedirs(out, exist_ok=True)
     save_file(tensors, os.path.join(out, "model.safetensors"), metadata={"format": "pt"})

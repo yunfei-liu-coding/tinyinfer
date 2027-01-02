@@ -16,6 +16,7 @@ const state = {
   asr: { file: null, url: null, recorder: null },
   tts: { audioUrl: null, voices: [] },
   ocr: { file: null, url: null },
+  video: { imageData: null },
   vla: { mainData: null, wristData: null, lastResult: null, downloadUrl: null },
 };
 
@@ -1096,6 +1097,25 @@ function bindVideo() {
     const isCustom = $('#vid-size').value === 'custom';
     $('#vid-custom-wrap').classList.toggle('hidden', !isCustom);
   });
+  $('#vid-image').addEventListener('change', (evt) => {
+    const file = evt.target.files && evt.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      state.video.imageData = String(reader.result);
+      const preview = $('#vid-image-preview');
+      preview.src = state.video.imageData;
+      preview.classList.remove('hidden');
+    };
+    reader.readAsDataURL(file);
+  });
+  $('#vid-image-clear').addEventListener('click', () => {
+    state.video.imageData = null;
+    $('#vid-image').value = '';
+    const preview = $('#vid-image-preview');
+    preview.src = '';
+    preview.classList.add('hidden');
+  });
   $('#vid-run').addEventListener('click', async () => {
     const prompt = $('#vid-prompt').value.trim();
     if (!prompt) {
@@ -1111,11 +1131,14 @@ function bindVideo() {
       seed: parseOptionalInt($('#vid-seed').value),
       guidance_scale: parseOptionalFloat($('#vid-cfg').value),
       negative_prompt: $('#vid-negative').value.trim() || null,
+      image: state.video.imageData || null,
     };
     const button = $('#vid-run');
     const status = $('#vid-status');
     button.disabled = true;
-    status.textContent = '生成中（1280×704 / 81 帧约需 7 分钟）...';
+    status.textContent = state.video.imageData
+      ? '图生视频生成中（1280×704 / 81 帧约需 7 分钟）...'
+      : '生成中（1280×704 / 81 帧约需 7 分钟）...';
     try {
       const data = await apiJson('/api/video', {
         method: 'POST',

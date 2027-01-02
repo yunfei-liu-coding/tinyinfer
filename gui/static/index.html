@@ -264,6 +264,15 @@
           <textarea id="vid-prompt" rows="3" placeholder="描述要生成的视频画面..."></textarea>
         </label>
         <div class="form-grid">
+          <label class="full">首帧图片（可选，上传后为图生视频）
+            <div class="upload-row">
+              <input type="file" id="vid-image" accept="image/*">
+              <button id="vid-image-clear" class="btn ghost small" type="button">清除</button>
+            </div>
+          </label>
+        </div>
+        <img id="vid-image-preview" class="preview small hidden" alt="首帧预览">
+        <div class="form-grid">
           <label>尺寸（宽 × 高）
             <select id="vid-size">
               <option value="1280x704" selected>1280 × 704（720p 横屏）</option>
