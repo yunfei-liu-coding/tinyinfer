@@ -1024,6 +1024,7 @@ function bindImage() {
       size: size || '1024x1024',
       n: parseInt($('#img-n').value, 10) || 1,
       seed: parseOptionalInt($('#img-seed').value),
+      steps: parseOptionalInt($('#img-steps').value),
     };
     const button = $('#img-run');
     const status = $('#img-status');

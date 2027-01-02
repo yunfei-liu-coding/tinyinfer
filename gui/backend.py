@@ -128,7 +128,7 @@ def _common_fields(model_path: str, *, dtype: bool = True, quant: bool = True,
             _select(
                 "quantization",
                 "量化",
-                [["", "无（按 checkpoint）"], ["w8a8", "W8A8 int8（加载时量化）"]],
+                [["", "无（按 checkpoint）"], ["w8a8", "W8A8 int8（加载时量化）"], ["fp8", "FP8 E4M3（加载时量化）"]],
                 "",
             )
         )
@@ -310,15 +310,16 @@ def _build_task_specs() -> list[dict[str, Any]]:
         },
         {
             "id": "image",
-            "name": "Qwen-Image",
+            "name": "图像生成",
             "category": "image",
-            "description": "Qwen-Image-2.1-Turbo 文生图（8 步，W8A8 checkpoint）",
+            "description": "Qwen-Image-2.1-Turbo / Z-Image-Turbo 文生图（按 config.json 的 model_type 自动选择）",
             "remote_url": "http://127.0.0.1:8785",
             "remote_health": "/health",
-            "fields": _common_fields("D:/models/Qwen-Image-2.1-Turbo-tinyinfer-w8a8")
+            "fields": _common_fields("D:/models/Z-Image-Turbo-tinyinfer-w8a8")
             + [
                 _bool("offload", "阶段换入/换出（省显存）", True, advanced=True),
-                _bool("use_kv_cache", "文本前缀 KV cache", True, advanced=True),
+                _bool("use_kv_cache", "文本前缀 KV cache（仅 Qwen-Image）", True, advanced=True),
+                _int("steps", "默认去噪步数", None, optional=True, advanced=True, help="留空用模型默认（Z-Image 默认 8）"),
                 _int("seed", "默认 seed", None, optional=True, advanced=True),
             ],
             "capabilities": {},
@@ -549,6 +550,21 @@ def _create_local_model(task: str, cfg: dict[str, Any]) -> Any:
             model_path, device=device, dtype=dtype, quantization=quant, served_model_name=served
         )
     if task == "image":
+        with open(os.path.join(model_path, "config.json"), "r", encoding="utf-8") as f:
+            model_type = json.load(f).get("model_type", "qwen_image21")
+        if model_type == "z_image":
+            from tinyinfer.image.z_image_synthesizer import ZImageSynthesizer
+
+            return ZImageSynthesizer(
+                model_path,
+                device=device,
+                dtype=dtype,
+                quantization=quant,
+                served_model_name=served,
+                seed=cfg.get("seed"),
+                num_inference_steps=cfg.get("steps"),
+                offload=bool(cfg.get("offload", True)),
+            )
         from tinyinfer.image.qwen_image_synthesizer import QwenImageSynthesizer
 
         return QwenImageSynthesizer(
@@ -920,7 +936,9 @@ def local_ocr(slot: Slot, raw: bytes, *, task: str, prompt: str, max_new_tokens:
     }
 
 
-def local_image(slot: Slot, *, prompt: str, size: str, n: int, seed: int | None) -> list[str]:
+def local_image(
+    slot: Slot, *, prompt: str, size: str, n: int, seed: int | None, steps: int | None = None
+) -> list[str]:
     from tinyinfer.server.image_http import parse_size
 
     if not prompt.strip():
@@ -930,7 +948,12 @@ def local_image(slot: Slot, *, prompt: str, size: str, n: int, seed: int | None)
     height, width = parse_size(size)
     with slot.lock:
         images = slot.model.generate(
-            prompt, height=height, width=width, seed=seed, num_images=int(n)
+            prompt,
+            height=height,
+            width=width,
+            seed=seed,
+            num_images=int(n),
+            steps=steps,
         )
     return [_encode_png_b64(image) for image in images]
 
@@ -1077,7 +1100,15 @@ async def remote_ocr(
     }
 
 
-async def remote_image(base_url: str, *, prompt: str, size: str, n: int, seed: int | None) -> list[str]:
+async def remote_image(
+    base_url: str,
+    *,
+    prompt: str,
+    size: str,
+    n: int,
+    seed: int | None,
+    steps: int | None = None,
+) -> list[str]:
     if not prompt.strip():
         raise ValueError("提示词不能为空")
     body = {
@@ -1087,6 +1118,8 @@ async def remote_image(base_url: str, *, prompt: str, size: str, n: int, seed: i
         "response_format": "b64_json",
         "seed": seed,
     }
+    if steps is not None:
+        body["steps"] = int(steps)
     try:
         async with httpx.AsyncClient(timeout=900.0) as client:
             resp = await client.post(f"{base_url}/v1/images/generations", json=body)

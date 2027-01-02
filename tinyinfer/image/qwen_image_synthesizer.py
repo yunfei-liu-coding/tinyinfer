@@ -310,6 +310,7 @@ class QwenImageSynthesizer:
         width: int = 1024,
         seed: int | None = None,
         num_images: int = 1,
+        steps: int | None = None,
         use_kv_cache: bool | None = None,
         latents: torch.Tensor | None = None,
     ) -> list[Image.Image]:
@@ -318,6 +319,11 @@ class QwenImageSynthesizer:
             raise TypeError("prompt must be a string")
         if num_images <= 0:
             raise ValueError("num_images must be positive")
+        if steps is not None and int(steps) != len(self.sigmas):
+            raise ValueError(
+                f"Qwen-Image 2.1-Turbo uses a fixed {len(self.sigmas)}-step schedule "
+                f"(got steps={steps})"
+            )
         height, width = self._normalize_size(height, width)
         prompt_embeds = self.encode_prompt(prompt)
         images: list[Image.Image] = []

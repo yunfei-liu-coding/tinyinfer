@@ -95,6 +95,7 @@ class ImageRequest(BaseModel):
     size: str = "1024x1024"
     n: int = 1
     seed: int | None = None
+    steps: int | None = None
 
 
 class Pi05Request(BaseModel):
@@ -406,6 +407,7 @@ def create_gui_app(manager: ModelManager | None = None) -> FastAPI:
                     size=request.size,
                     n=request.n,
                     seed=request.seed,
+                    steps=request.steps,
                 )
             else:
                 images = await remote_image(
@@ -414,6 +416,7 @@ def create_gui_app(manager: ModelManager | None = None) -> FastAPI:
                     size=request.size,
                     n=request.n,
                     seed=request.seed,
+                    steps=request.steps,
                 )
         except Exception as exc:
             raise _http_error(exc) from exc

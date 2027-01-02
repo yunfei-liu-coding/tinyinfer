@@ -21,7 +21,7 @@
 - **语音合成**：零样本声音克隆（参考音频 + 参考文本），支持非自回归流匹配、自回归语音 token + 声码器与 Qwen3-TTS（talker + 5 层 code predictor + ECAPA-TDNN 说话人编码器 + 12 Hz speech tokenizer 解码器，支持 ICL 与 x-vector-only 克隆），OpenAI 兼容 `/v1/audio/speech`（wav / pcm）
 - **Web GUI**：`gui/` 提供本地 Web 工作台（FastAPI + 原生前端，浏览器打开即用），覆盖文本对话、语音识别（Qwen3-ASR / Whisper / Paraformer）、语音合成（Qwen3-TTS / F5-TTS / CosyVoice2）、OCR、图像生成与 pi0.5 VLA；每个模型支持进程内本地加载（模型路径 / 设备 / 精度 / W8A8 / 加载前卸载其他本地模型）或连接已有 tinyinfer HTTP 服务，支持浏览器录音、试听与下载
 - **OCR 识别**：视觉编码器 + 多模态位置编码 + 增量 KV cache 贪心解码，支持文本 / 表格 / 公式 / 图表提示，`/v1/ocr` 接口
-- **图像生成**：文本塔编码提示词 + flow matching DiT（8 步 Euler、文本前缀 KV cache）+ 单帧 VAE 解码，阶段换入/换出使 W8A8 checkpoint 可在 12 GiB 显存运行，OpenAI 兼容 `/v1/images/generations`（b64_json / png）
+- **图像生成**：支持 Qwen-Image-2.1-Turbo（Qwen3-VL 文本塔 + flow matching DiT + 单帧 3D VAE，8 步、文本前缀 KV cache）与 Z-Image-Turbo（Qwen3-4B 文本塔 + S3-DiT + Flux 16 通道 VAE，默认 8 步、可选 CFG 分支），阶段换入/换出使 W8A8 checkpoint 可在 12 GiB 显存运行，OpenAI 兼容 `/v1/images/generations`（b64_json / png，`steps` 扩展字段覆盖默认去噪步数）
 - **TP / PP 接口**：`ParallelContext`、`CommBackend`（gloo）、分片线性层 / 词表层、`PPProxyTensors`（默认 `tp=pp=1`）
 
 ## 模型支持列表
@@ -51,8 +51,9 @@
 | PaddleOCR-VL | bf16 | 0.28 s/张（640×200 小图 34 token） |
 | PaddleOCR-VL | W8A8 int8 | 0.35 s/张（现场量化） |
 | Qwen-Image-2.1-Turbo | W8A8 int8 | 1024×1024 15.0 s/张（8 步，峰值 8.1 GiB） |
+| Z-Image-Turbo | W8A8 int8 | 1024×1024 11.0 s/张（8 步，峰值 6.4 GiB） |
 
-> FPS 口径：文本为 decode tokens/s，VLA 为每秒推理次数，Whisper / Paraformer / Qwen3-ASR 为音频秒/推理秒（实时倍率），TTS 为端到端合成的音频秒/推理秒（含前端、采样与声码器），OCR 为单张图片端到端识别耗时，图像生成为单张 1024×1024 端到端耗时（含文本编码、8 步去噪与 VAE 解码）；RTX 3080 Ti 12GB 实测（pi0.5 为 5070 Ti 16GB；Qwen4 双卡为 3080 Ti 12GB + 5070 Ti 16GB 按层切分；Qwen4 单卡两条 MoE 路径均为 5070 Ti 16GB，宿主内存约 16.4 GB）。Qwen-Image 只提供 W8A8 转换（bf16 权重约 30 GiB，12 / 16 GiB 显卡放不下）。
+> FPS 口径：文本为 decode tokens/s，VLA 为每秒推理次数，Whisper / Paraformer / Qwen3-ASR 为音频秒/推理秒（实时倍率），TTS 为端到端合成的音频秒/推理秒（含前端、采样与声码器），OCR 为单张图片端到端识别耗时，图像生成为单张 1024×1024 端到端耗时（含文本编码、8 步去噪与 VAE 解码）；RTX 3080 Ti 12GB 实测（pi0.5 为 5070 Ti 16GB；Qwen4 双卡为 3080 Ti 12GB + 5070 Ti 16GB 按层切分；Qwen4 单卡两条 MoE 路径均为 5070 Ti 16GB，宿主内存约 16.4 GB）。Qwen-Image / Z-Image 默认只转换 W8A8 checkpoint（bf16 权重分别约 30 / 20 GiB，12 / 16 GiB 显卡放不下）。
 
 ## 环境与安装
 
@@ -341,7 +342,11 @@ print(recognizer.recognize(Image.open("page.png"), task="ocr"))  # {"text", "tas
 
 输入为单张图片（PNG / JPEG 等任意 PIL 可读格式），按元素级识别输出文本 / Markdown / LaTeX；`--quantization w8a8` 可现场量化（此 0.9B 模型解码为访存瓶颈，W8A8 略慢于 bf16）。
 
-### Qwen-Image 图像生成服务
+### 图像生成服务（Qwen-Image / Z-Image）
+
+`examples/run_image_server.py` 按 `config.json` 的 `model_type` 自动选择管线（`qwen_image21` / `z_image`），共用同一个 `/v1/images/generations` 接口。
+
+#### Qwen-Image-2.1-Turbo
 
 下载 HF `Qwen/Qwen-Image-2.1-Turbo`（`transformer/` 两个分片 14.2 GB、`text_encoder/model.safetensors` 17.5 GB、`vae/` 0.68 GB、`processor/` 与各 `config.json`，共约 32.4 GB）并转换为 tinyinfer W8A8 checkpoint（约 15.4 GB）：
 
@@ -369,6 +374,42 @@ image.save("out.png")  # RGBA PIL Image
 
 `size` 为 `WxH`（宽高均为 32 的倍数，`auto` → 1024×1024），`n` 为 1–4（`response_format=png` 时仅 `n=1`），输出 RGBA PNG；`seed` 为扩展字段（同 seed 同图，`n` 张图依次使用 `seed + i`）。默认阶段换入/换出（文本塔与 DiT 常驻 CPU 内存、按阶段搬上 GPU，VAE 常驻显存，12 GiB 卡峰值 8.1 GiB），`--no-offload` 让三者常驻显存，`--no-kv-cache` 关闭文本前缀 KV cache。仅支持文生图（默认 8 步 sigma 表），不支持图像编辑 / 参考图输入；12 GiB 卡建议不超过 1536×1024（2048×2048 在 16 GiB 卡峰值 11.2 GiB，12 GiB 卡会因显存溢出导致 VAE 解码极慢）。
 
+#### Z-Image-Turbo
+
+下载 ModelScope / HF `Tongyi-MAI/Z-Image-Turbo`（`transformer/` fp32 分片 24.6 GB、`text_encoder/` Qwen3-4B 8.0 GB、`vae/` 0.16 GB、`tokenizer/`、`scheduler/` 与各 `config.json`，共约 32.9 GB）并转换为 tinyinfer W8A8 checkpoint（约 9.9 GB；默认 `--quantize w8a8`，文本塔与 DiT 一起量化，`t_embedder` / `cap_embedder` 保持 bf16，VAE 保持 bf16）：
+
+```bash
+python tools/convert_z_image_checkpoint.py \
+  --source D:/models/Z-Image-Turbo \
+  --output D:/models/Z-Image-Turbo-tinyinfer-w8a8 --quantize w8a8
+python examples/run_image_server.py --model-path D:/models/Z-Image-Turbo-tinyinfer-w8a8 --port 8785
+
+curl http://127.0.0.1:8785/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{"model": "z-image-turbo", "prompt": "A red apple on a wooden table, studio photo", "size": "1024x1024", "seed": 42, "steps": 8, "response_format": "png"}' \
+  -o out.png
+```
+
+Python API：
+
+```python
+from tinyinfer.image.z_image_synthesizer import ZImageSynthesizer
+
+synth = ZImageSynthesizer(r"D:\models\Z-Image-Turbo-tinyinfer-w8a8", device="cuda:0")
+image = synth.generate("A red apple on a wooden table, studio photo", height=1024, width=1024, seed=42)[0]
+image.save("out.png")  # RGB PIL Image
+# 可选 CFG 分支（Turbo 默认 guidance_scale=0 关闭；开启后每步两次 DiT 前向）
+cfg = synth.generate(
+    "A red apple on a wooden table, studio photo", height=1024, width=1024, seed=42,
+    guidance_scale=2.0, negative_prompt="blurry, low quality", cfg_normalization=1.0,
+)[0]
+```
+
+- 管线：Qwen3-4B 文本塔（只保留 0..34 层，取 `hidden_states[-2]`、无 final norm；默认 W8A8）→ S3-DiT（30 主层 + 2 noise refiner + 2 context refiner，3 轴 RoPE，pad 到 32 的倍数）→ 静态 shift 3.0 的 8 步 FlowMatch Euler → Flux 16 通道 VAE 解码，输出 RGB PNG；
+- `steps` 可覆盖默认去噪步数（HTTP `steps` 字段 / GUI「去噪步数」/ `run_image_server.py --steps` / `generate(steps=...)`），Turbo 默认 8 步；
+- CFG 分支：`guidance_scale > 0` 时 `pred = pos + g * (pos - neg)`，`negative_prompt` 经同一模板编码；`cfg_normalization > 0` 将 `||pred||` 裁剪到 `cfg_norm * ||pos||`，`cfg_truncation <= 1` 时在 `t_norm > cfg_truncation` 的早期步关闭 CFG；默认 `guidance_scale=0`（无 CFG，单次前向）；
+- 合成器宽高向下取整到 16 的倍数（HTTP 接口仍按 32 的倍数校验），`seed` 同图、`n` 张依次 `seed + i`；默认阶段换入/换出（W8A8 文本塔 4.0 GiB、DiT 5.8 GiB、VAE 0.09 GiB，12 GiB 卡峰值 6.4 GiB），`--no-offload` 让文本塔与 DiT 常驻显存（约 9.9 GiB，需 16 GiB 卡）。
+
 ## Web GUI
 
 `gui/` 是一个本地 Web 工作台（FastAPI + 原生 HTML/JS，无额外前端构建），在仓库根目录运行：
@@ -378,7 +419,7 @@ python gui/app.py --port 8790
 # 浏览器打开 http://127.0.0.1:8790
 ```
 
-- **页面**：文本对话（OpenAI chat，SSE 流式与参数调节）、语音识别（Qwen3-ASR / Whisper / Paraformer，支持上传 WAV 或浏览器录音、语言 / 翻译 / 上下文提示）、语音合成（Qwen3-TTS / F5-TTS / CosyVoice2，试听与下载 WAV、注册参考音色）、OCR 识别（文本 / 表格 / 公式 / 图表 / 自定义提示）、图像生成（尺寸 / 数量 / seed）、VLA 策略（pi0.5 状态 + 相机图像 → 动作）、模型管理（状态总览与一键卸载）。
+- **页面**：文本对话（OpenAI chat，SSE 流式与参数调节）、语音识别（Qwen3-ASR / Whisper / Paraformer，支持上传 WAV 或浏览器录音、语言 / 翻译 / 上下文提示）、语音合成（Qwen3-TTS / F5-TTS / CosyVoice2，试听与下载 WAV、注册参考音色）、OCR 识别（文本 / 表格 / 公式 / 图表 / 自定义提示）、图像生成（尺寸 / 数量 / seed / 去噪步数，按 checkpoint 自动选择 Qwen-Image 或 Z-Image 管线）、VLA 策略（pi0.5 状态 + 相机图像 → 动作）、模型管理（状态总览与一键卸载）。
 - **两种使用方式**：每个模型可在页面顶部「配置 / 加载」中选择 **本地加载**（在 GUI 进程内加载 checkpoint，可配置模型路径、设备、dtype、W8A8 量化与高级参数，默认勾选“加载前卸载其他本地模型”以适配 12–16 GiB 显存）或 **远程服务**（填写已启动的 `examples/run_*_server.py` 地址，由 GUI 转发请求并检测 `/health`）。模型配置保存在浏览器 localStorage。
 - **目录**：`gui/app.py`（FastAPI 路由与静态资源）、`gui/backend.py`（任务注册、本地加载器、远程代理与推理封装）、`gui/static/`（`index.html` / `style.css` / `app.js`）。
 
@@ -388,7 +429,7 @@ python gui/app.py --port 8790
 pytest tests -q
 ```
 
-覆盖权重加载、与 HF / FunASR / 官方实现 / ONNX / diffusers 的 logits / token / 波形 / 像素对照、调度与 paged KV、HTTP 端到端、Web GUI 路由 / 本地加载与远程代理、TP/PP、W8A8、CUDA Graph、pi0.5、Whisper、Paraformer、Qwen3-ASR、TTS（F5-TTS / CosyVoice2 / Qwen3-TTS）、OCR、图像生成与 MoE / 线性注意力文本模型（`test_weights / test_forward / test_scheduler / test_server / test_gui / test_parallel / test_quantization / test_cuda_graph / test_pi05 / test_whisper / test_paraformer / test_qwen3_asr / test_f5_tts / test_cosyvoice2 / test_qwen3_tts / test_ocr / test_qwen_image / test_qwen4`）；缺少真实 checkpoint 的测试自动 `pytest.skip`。
+覆盖权重加载、与 HF / FunASR / 官方实现 / ONNX / diffusers 的 logits / token / 波形 / 像素对照、调度与 paged KV、HTTP 端到端、Web GUI 路由 / 本地加载与远程代理、TP/PP、W8A8、CUDA Graph、pi0.5、Whisper、Paraformer、Qwen3-ASR、TTS（F5-TTS / CosyVoice2 / Qwen3-TTS）、OCR、图像生成（Qwen-Image / Z-Image）与 MoE / 线性注意力文本模型（`test_weights / test_forward / test_scheduler / test_server / test_gui / test_parallel / test_quantization / test_cuda_graph / test_pi05 / test_whisper / test_paraformer / test_qwen3_asr / test_f5_tts / test_cosyvoice2 / test_qwen3_tts / test_ocr / test_qwen_image / test_z_image / test_qwen4`）；缺少真实 checkpoint 的测试自动 `pytest.skip`。
 
 ## 实测数据（RTX 3080 Ti 12GB）
 
@@ -415,6 +456,9 @@ pytest tests -q
 | Qwen-Image-2.1-Turbo | 512×512 8 步生成（含文本编码） | — | 10.8 s（编码 5.2 / 去噪 5.5 / 解码 0.12） |
 | Qwen-Image-2.1-Turbo | 1024×1024 8 步生成 | — | 15.0 s（编码 5.3 / 去噪 9.2 / 解码 0.47） |
 | Qwen-Image-2.1-Turbo | 1536×1024 8 步生成 | — | 18.8 s（编码 5.3 / 去噪 12.9 / 解码 0.70） |
+| Z-Image-Turbo | 权重显存 / 加载 | —（bf16 约 20 GiB） | 0.10 GiB 常驻 / 峰值 6.37 GiB / 2.6 s |
+| Z-Image-Turbo | 512×512 8 步生成（含文本编码） | — | 7.5 s（编码 2.7 / 去噪 4.7 / 解码 0.06） |
+| Z-Image-Turbo | 1024×1024 8 步生成 | — | 11.0 s（编码 2.6 / 去噪 8.1 / 解码 0.25） |
 
 - Qwen3.5 CUDA Graph decode 相对 eager 提速 1.17×（bf16）/ ~1.33×（W8A8），输出 token 与 logits 逐位一致；
   W8A8 每步 kernel 启动 833 → 386、`aten::empty` 860 → 364（`empty_like` 176 → 80，总分配 684 → 444）、`copy_` 132 → 20，
@@ -429,6 +473,7 @@ pytest tests -q
 - Qwen3-TTS-12Hz-1.7B-Base 与官方 `qwen_tts` 实现对照：ECAPA-TDNN 说话人编码器与 24 kHz mel 前端最大误差 0.0、talker 提示词嵌入最大差 2.4e-4（bf16）、12 Hz speech tokenizer 解码器 fp32 最大误差约 2e-5（chunked 解码一致）；端到端中文合成经 Qwen3-ASR 回读与输入完全一致（"你好，欢迎使用语音合成系统。"），ICL / x-vector-only / 指定语种 / 非流式 / 倍速模式均通过，W8A8 回读一致；
 - PaddleOCR-VL 与 HF 参考实现 last-position logits 余弦 0.9997、贪心 20/20 token 一致，W8A8 输出文本与 bf16 一致，详见 [docs/plan.md](docs/plan.md) 16 节；
 - Qwen-Image-2.1-Turbo（W8A8）与官方 diffusers 管线（bf16）对照：256×256 同 seed 8 步采样初始 latents 完全一致，逐步速度场余弦 0.9992 → 0.9963，最终图像像素余弦 0.998（平均绝对差 4.4/255）；DiT 2 层 fp32 切片逐元素误差 < 2e-4、32 层 bf16 余弦 0.99945，文本塔 bf16 与 diffusers 嵌入余弦 0.9994（W8A8 0.925），VAE 解码 fp32 最大误差 4.1e-6，详见 [docs/plan.md](docs/plan.md) 19 节。
+- Z-Image-Turbo（W8A8）与官方 diffusers 管线（bf16）对照：1024×1024、8 步、seed 42 的提示词嵌入余弦 0.985，最终 latents 余弦 0.991，解码图像像素余弦 0.998（平均绝对差 0.023）；可选 CFG（256×256、4 步、g=2.0 + 归一化 + 截断）latents 余弦 0.974；DiT 2 层 fp32 切片逐元素误差 < 2e-4、全模型 W8A8 随机输入余弦 0.968，文本塔 2 层 fp32 切片与 transformers 余弦 > 0.99999，VAE 解码 fp32 余弦 > 0.99999，详见 [docs/plan.md](docs/plan.md) 21 节。
 - Qwen4-35B-A3B（W4A8）tiny fp32 模型与 transformers `Qwen4ExpForCausalLM` 对照：prefill logits 最大误差 < 2e-3、余弦 > 0.9999，cached decode 逐 token 一致；量化格式（dense int8 / embed 打包 / int4 专家重打包）与官方 bf16 checkpoint 逐元素核对；真实 msModelSlim W4A8 checkpoint（14 shard，加载 17.4 s）在 3080 Ti 12GB + 5070 Ti 16GB 双卡按层切分（16 / 24 层）可运行；开启 `--dense-quantized` 后稳态 decode ~136 tok/s（7.1 ms/tok 中位数，显存 allocated 7.73 / 10.63 GiB），checkpoint smoke 测试（"The capital of France is" → " Paris"）通过，详见 [docs/qwen4-35b-a3b/README.md](docs/qwen4-35b-a3b/README.md)。
 
 ## 目录结构
@@ -436,7 +481,7 @@ pytest tests -q
 ```
 tinyinfer/
 ├── tinyinfer/
-│   ├── models/       # qwen3_5.py / qwen4.py / qwen3.py / qwen3_asr.py / qwen3_tts.py / qwen3_tts_tokenizer.py / pi05.py / whisper.py / paraformer.py / f5_tts.py / vocos.py / qwen2.py / s3tokenizer.py / campplus.py / cosyvoice2_flow.py / hift.py / paddleocr_vl.py / qwen3_vl.py / qwen_image21.py / qwen_image_vae.py / registry.py
+│   ├── models/       # qwen3_5.py / qwen4.py / qwen3.py / qwen3_asr.py / qwen3_tts.py / qwen3_tts_tokenizer.py / pi05.py / whisper.py / paraformer.py / f5_tts.py / vocos.py / qwen2.py / s3tokenizer.py / campplus.py / cosyvoice2_flow.py / hift.py / paddleocr_vl.py / qwen3_vl.py / qwen_image21.py / qwen_image_vae.py / z_image.py / flux_vae.py / registry.py
 │   ├── layers/       # linear.py（含 W8A8）/ attention.py / linear_attn.py / norm.py / rotary.py
 │   ├── cache/        # kv_pool.py / gdn_state_pool.py / scheduler.py
 │   ├── executor/     # forward_batch.py / model_runner.py
@@ -445,12 +490,12 @@ tinyinfer/
 │   ├── vla/          # pi05_policy.py
 │   ├── audio/        # whisper_transcriber.py / fbank.py / paraformer_transcriber.py / qwen3_asr_transcriber.py / f5tts_synthesizer.py / cosyvoice2_synthesizer.py / qwen3_tts_synthesizer.py
 │   ├── ocr/          # paddleocr_vl.py
-│   ├── image/        # qwen_image_synthesizer.py
+│   ├── image/        # qwen_image_synthesizer.py / z_image_synthesizer.py
 │   ├── server/       # engine.py / tokenizer.py / http.py / pi05_http.py / whisper_http.py / asr_http.py / tts_http.py / ocr_http.py / image_http.py
 │   └── utils/        # weights.py
 ├── examples/         # run_server.py / run_qwen4.py / run_pi05_server.py / run_whisper_server.py / run_paraformer_server.py / run_qwen3_asr_server.py / run_tts_server.py / run_ocr_server.py / run_image_server.py
 ├── gui/              # app.py / backend.py / static/（index.html / style.css / app.js）
-├── tools/            # convert_pi05_checkpoint.py / convert_paraformer_checkpoint.py / convert_f5tts_checkpoint.py / convert_cosyvoice2_checkpoint.py / convert_qwen_image_checkpoint.py / gen_pi05_reference.py
+├── tools/            # convert_pi05_checkpoint.py / convert_paraformer_checkpoint.py / convert_f5tts_checkpoint.py / convert_cosyvoice2_checkpoint.py / convert_qwen_image_checkpoint.py / convert_z_image_checkpoint.py / gen_pi05_reference.py
 ├── tests/
 └── docs/plan.md      # 设计、里程碑 M0–M13、数值与实测记录
 ```
@@ -467,7 +512,7 @@ tinyinfer/
 - [seppia](https://github.com/sfumato-ai/seppia)：Qwen4 单卡 GPU 专家缓存（pinned host + GPU LRU 槽位池）、spill MoE、fill split / shared expert 重叠、DFlash2 投机解码参考与 profile 基线
 - [TinyOps](https://github.com/yunfei-liu-coding/tinyops)：全部手写算子库
 - [HuggingFace transformers](https://github.com/huggingface/transformers)：Qwen3.5-4B、Qwen4Exp、Whisper-large-v3、Qwen2（CosyVoice2 LLM）、Qwen3-VL 文本塔与 PaddleOCR-VL 的参考实现与精度基准
-- [HuggingFace diffusers](https://github.com/huggingface/diffusers)：Qwen-Image-2.1 的 DiT / VAE / pipeline 参考实现
+- [HuggingFace diffusers](https://github.com/huggingface/diffusers)：Qwen-Image-2.1 与 Z-Image 的 DiT / VAE / pipeline 参考实现
 - [openpi](https://github.com/Physical-Intelligence/openpi)（RUABench-Policy/upstream_deps/openpi）：pi0.5 VLA 模型结构、预处理管线与 JAX 参考输出；RUABench 提供 `ruabench.pi05.v1` 协议与 checkpoint
 - [FunASR](https://github.com/modelscope/FunASR)：Paraformer-large 模型、CIF、WavFrontend / LFR / CMVN 与 fbank 语义
 - [F5-TTS](https://github.com/SWivid/F5-TTS)、[Matcha-TTS](https://github.com/shivammehta25/Matcha-TTS)、[Vocos](https://github.com/gemelo-ai/vocos)、[x-transformers](https://github.com/lucidrains/x-transformers)：F5-TTS 流匹配 DiT、CFM 调度器、RoPE 布局与 mel 声码器参考实现

@@ -2,10 +2,12 @@
 
 Request: JSON body with ``prompt``, optional ``model``, ``n`` (1-4),
 ``size`` (``WxH``, both multiples of 32, or ``auto`` -> 1024x1024),
-``response_format`` (``b64_json`` / ``png``) and ``seed`` (extension).
+``response_format`` (``b64_json`` / ``png``), ``seed`` and ``steps``
+(extensions; ``steps`` overrides the denoising step count, e.g. Z-Image's
+default 8; Qwen-Image 2.1-Turbo has a fixed 8-step schedule).
 Response: OpenAI-style ``{"created": ..., "data": [{"b64_json": ...}]}``, or a
 single ``image/png`` body for ``response_format="png"`` (requires ``n == 1``).
-Images are RGBA PNGs (the VAE decodes 4 channels, alpha included).
+Images are PNGs (Qwen-Image decodes RGBA, Z-Image decodes RGB).
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ class ImageGenerationRequest(BaseModel):
     size: str = "1024x1024"
     response_format: str = "b64_json"
     seed: int | None = None
+    steps: int | None = None
 
 
 def parse_size(size: str) -> tuple[int, int]:
@@ -111,7 +114,12 @@ def create_image_app(synthesizer: Any) -> FastAPI:
         try:
             with request.app.state.lock:
                 images = synthesizer.generate(
-                    body.prompt, height=height, width=width, seed=body.seed, num_images=body.n
+                    body.prompt,
+                    height=height,
+                    width=width,
+                    seed=body.seed,
+                    num_images=body.n,
+                    steps=body.steps,
                 )
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

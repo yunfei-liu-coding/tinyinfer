@@ -1,26 +1,33 @@
-"""Qwen3 dense decoder stack shared by Qwen3-ASR and Qwen3-TTS.
+"""Qwen3 dense decoder stack shared by Qwen3-ASR, Qwen3-TTS and Z-Image.
 
 Implements the decoder-only Qwen3 language model used as the text tower of
-Qwen3-ASR-1.7B, the talker of Qwen3-TTS-12Hz-1.7B and its 5-layer code
-predictor: pre-RMSNorm layers, GQA with per-head ``q_norm`` / ``k_norm``,
-NeoX-style RoPE, SwiGLU MLP and a ragged single-sequence KV cache.
+Qwen3-ASR-1.7B, the talker of Qwen3-TTS-12Hz-1.7B, its 5-layer code predictor
+and Z-Image's prompt encoder: pre-RMSNorm layers, GQA with per-head ``q_norm``
+/ ``k_norm``, NeoX-style RoPE, SwiGLU MLP and a ragged single-sequence KV
+cache.
 
 The 3-axis M-RoPE of the multimodal wrappers degenerates to plain 1-D RoPE for
 a single unpadded sequence (all position axes are equal), so standard RoPE is
 used.  Embeddings and LM heads live in the wrapper models; :class:`Qwen3Model`
-maps a ``(T, hidden)`` embedding sequence to the post-norm hidden states.
+maps a ``(T, hidden)`` embedding sequence to the post-norm hidden states, while
+:class:`Qwen3TextModel` (Z-Image) adds the token embedding and returns the raw
+decoder output without the final RMSNorm.
 """
 from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import tinyops
 import torch
 from torch import nn
 
-from ..layers.linear import LinearBase
+from ..layers.linear import Embedding, LinearBase
+from ..utils.weights import default_weight_loader
+from .base import BaseModel
+from .qwen3_vl import normalize_quantization
 
 
 @dataclass
@@ -326,3 +333,102 @@ class Qwen3Model(nn.Module):
         if cache is not None:
             cache.length = past_len + tokens
         return self.norm(hidden_states)
+
+
+class Qwen3TextModel(BaseModel):
+    """Embedding + decoder layers; returns the last layer output (pre final norm).
+
+    Z-Image reads the second-to-last hidden state of a 36-layer Qwen3-4B text
+    tower (``hidden_states[-2]`` with transformers >= 5, i.e. layer 34 output,
+    skipping layer 35 and the final RMSNorm), so the converted checkpoint keeps
+    layers ``0..34`` only and this model runs them without a final norm.
+    """
+
+    def __init__(
+        self,
+        config: Qwen3Config,
+        dtype: torch.dtype | None = None,
+        device: torch.device | None = None,
+        quantization: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.quantization = normalize_quantization(quantization)
+        self.embed_tokens = Embedding(
+            config.vocab_size, config.hidden_size, dtype=dtype, device=device
+        )
+        self.layers = nn.ModuleList(
+            [
+                Qwen3DecoderLayer(
+                    config, dtype=dtype, device=device, quantization=self.quantization
+                )
+                for _ in range(config.num_hidden_layers)
+            ]
+        )
+        self.rotary_emb = Qwen3RotaryEmbedding(config.head_dim, config.rope_theta)
+
+    @torch.no_grad()
+    def quantize_weights(self) -> int:
+        """Convert every linear weight to int8 (``w8a8`` mode); call after loading."""
+        if self.quantization is None:
+            return 0
+        count = 0
+        for module in self.modules():
+            if isinstance(module, LinearBase):
+                module.quantize_weights()
+                count += 1
+        return count
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """``input_ids`` ``(B, T)`` -> hidden states ``(B, T, hidden)`` (no final norm)."""
+        batch, length = input_ids.shape
+        device = input_ids.device
+        hidden_states = self.embed_tokens(input_ids.reshape(-1))
+        positions = torch.arange(length, device=device)
+        cos, sin = self.rotary_emb(positions)
+        if batch > 1:
+            cos = cos.repeat(batch, 1).contiguous()
+            sin = sin.repeat(batch, 1).contiguous()
+        cu_seqlens = torch.arange(0, (batch + 1) * length, length, dtype=torch.int32, device=device)
+        for layer in self.layers:
+            hidden_states = layer(hidden_states, cos, sin, cu_seqlens, cu_seqlens, None, 0)
+        return hidden_states.view(batch, length, self.config.hidden_size)
+
+    def _route_weight(self, name: str, tensor: torch.Tensor) -> bool:
+        parts = name.split(".")
+        for split in range(len(parts) - 1, 0, -1):
+            try:
+                module = self.get_submodule(".".join(parts[:split]))
+            except AttributeError:
+                continue
+            if isinstance(module, (LinearBase, Embedding)):
+                module.load_weight(".".join(parts[split:]), tensor)
+                return True
+        return False
+
+    @torch.no_grad()
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        params_dict = dict(self.named_parameters())
+        loaded: set[str] = set()
+        for name, loaded_weight in weights:
+            if name.endswith(".weight_scale"):
+                if not self._route_weight(name, loaded_weight):
+                    raise KeyError(f"unexpected checkpoint scale: {name}")
+                loaded.add(name)
+                continue
+            if name not in params_dict:
+                raise KeyError(f"unexpected checkpoint weight: {name}")
+            if not self._route_weight(name, loaded_weight):
+                default_weight_loader(params_dict[name], loaded_weight)
+            loaded.add(name)
+        missing = set(params_dict) - loaded
+        if missing:
+            raise RuntimeError(f"missing {len(missing)} weights, e.g. {sorted(missing)[:8]}")
+        for module_name, module in self.named_modules():
+            if (
+                isinstance(module, LinearBase)
+                and module.is_quantized
+                and f"{module_name}.weight_scale" not in loaded
+            ):
+                raise RuntimeError(f"quantized layer {module_name} is missing weight_scale")
+        return loaded

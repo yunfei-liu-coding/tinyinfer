@@ -1455,3 +1455,103 @@ draft 数（默认 `min(3, max_drafts)`）。与 `--mtp-steps` 互斥（同时�
   （43.3 tok/s，含双卡 prefill ~0.63 s 与捕获 ~0.1 s）。
 - **测试**：新增 `test_qwen4_dflash2_multidevice_tiny`（2 卡 tiny 模型 2/2 层切分，覆盖 remote tap、
   跨卡 hidden、rollback/commit，spec 与 plain greedy 逐位一致）；原 `test_qwen4.py` 全套通过。
+
+## 21. Z-Image-Turbo 图像生成支持（M19）
+
+目标：在 tinyinfer 内实现 Z-Image / Z-Image-Turbo 文生图（Qwen3-4B 文本塔 + S3-DiT + Flux 16 通道 VAE 解码），
+复用现有 `LinearBase` / W8A8 与 `/v1/images/generations` 服务约定，并支持可选的 CFG 分支与 `steps` 参数覆盖。
+文本塔默认 W8A8；Turbo 默认 `guidance_scale=0`（无 CFG），需要时可开启 CFG（`negative_prompt` +
+`cfg_normalization` / `cfg_truncation`）。
+
+本地 checkpoint：ModelScope / HF `Tongyi-MAI/Z-Image-Turbo`（raw 32.85 GB：`transformer/` fp32 分片 24.6 GB、
+`text_encoder/` Qwen3-4B 8.0 GB、`vae/` 0.16 GB、`tokenizer/`、`scheduler/` 与各 `config.json`），W8A8 转换后位于
+`D:\models\Z-Image-Turbo-tinyinfer-w8a8`（9.9 GB）。参考实现为 diffusers 的 `ZImagePipeline` /
+`ZImageTransformer2DModel` / `AutoencoderKL` 与 transformers 的 `Qwen3Model`（仅开发期对照，非 tinyinfer 依赖）。
+
+### 21.1 模型（`z_image.py` / `flux_vae.py` / `qwen3.py` 的 `Qwen3TextModel`）
+
+| 模块 | 计算 | 算子 |
+|---|---|---|
+| `Qwen3TextModel` 35 层 | Qwen3-4B 文本塔（hidden 2560、32/8 头 GQA、head_dim 128、intermediate 9728、RoPE θ=1e6、q/k RMSNorm、SwiGLU）；Z-Image 取 `hidden_states[-2]`（transformers 5.17 下即第 34 层输出，跳过第 35 层与 final RMSNorm），转换时丢弃 `layers.35` 与 `norm`，模型返回末层输出（无 final norm） | `Embedding`、`RMSNorm`、`LinearBase`、`apply_rope` + `attention_prefill`（ragged cu_seqlens 因果） |
+| `ZImageTransformer` | S3-DiT：dim 3840、30 头 × 128、30 主层 + 2 `noise_refiner`（adaLN 调制）+ 2 `context_refiner`（无调制）、FFN 10240 SwiGLU、`cap_feat_dim` 2560、`in_channels` 16、patch 2×2、`t_scale` 1000、qk RMSNorm eps 1e-5；3 轴 RoPE（`rope_theta` 256、`axes_dims` [32,48,48]、`axes_lens` [1536,512,512]，交错成对展开，fp32 旋转）；`t_embedder` 256→1024→256 带 bias；`cap_embedder` = RMSNorm + Linear；`all_x_embedder.2-1` / `all_final_layer.2-1`；最终层 LayerNorm(eps 1e-6, 无 affine) × `(1 + adaLN(silu(temb)))` → Linear → unpatchify | `RMSNorm`、`LinearBase`、`attention_prefill`（非因果）、`silu` |
+| `FluxVAEDecoder` | Flux 16 通道 VAE 解码器（`decoder.*`）：conv_in → mid（2 ResNet + 单头 512 维空间 SDPA + ResNet）→ 4 个 up block（各 3 个 ResNet，前 3 个最近邻 2× 上采样 + 3×3 conv，第 1 个 ResNet 带 1×1 shortcut）→ GroupNorm(32, eps 1e-6) + SiLU + conv_out；`scaling_factor` 0.3611、`shift_factor` 0.1159，bf16 无 upcast | Conv、GroupNorm、SDPA、SiLU |
+
+要点：
+
+- 张量名与 diffusers checkpoint 完全一致；`load_weights` 严格全量加载（含 int8 层 `weight_scale` 检查）；
+- **padding 语义**：图像与文本 token 数都补齐到 32 的倍数（`SEQ_MULTI_OF=32`），batch=1 时 diffusers 不构造
+  attention mask，pad token 留在 attention 序列中并影响真实 token，因此实现保留 pad：caption pad 用
+  `cap_pad_token`，RoPE 位置为 `(cap_len+1..cap_padded_len, 0, 0)`；image pad 用 `x_pad_token`，位置 `(0,0,0)`；
+  真实图像 token 的 frame 位置为 `cap_padded_len + 1`，(h, w) 网格行优先；统一序列顺序 `[x_padded, cap_padded]`，
+  final layer 只作用于前 `x_tokens` 行；unpatchify 在 `(F_t=1, H_t, W_t, 1, pH, pW, C)` 视图上
+  permute `(6,0,3,1,4,2,5)`；
+- **W8A8**：DiT 276 个线性层中 273 个量化（`t_embedder.*` / `cap_embedder.*` 共 3 个按 diffusers
+  precision-sensitive 标记保持 bf16，`KEEP_FP_PREFIXES`）；文本塔 245 个线性层全部量化，`embed_tokens` 保持 bf16；
+  VAE 保持 bf16；`--quantize` 默认 `w8a8`（`--quantize none` 可转换 bf16，但约 20 GiB 放不进 12 / 16 GiB 卡）；
+- `tools/convert_z_image_checkpoint.py` 输出 `transformer/model.safetensors`、`text_encoder/model.safetensors`、
+  `vae/model.safetensors`、`tokenizer/`、`config.json`（`model_type=z_image`、`vae_scale_factor=8`、
+  `latent_channels=16`、`num_inference_steps=8`、`guidance_scale=0.0`、`shift=3.0`、`max_sequence_length=512`、
+  `quantization`、三个子模型配置）；真实 checkpoint 转换耗时：transformer 133.6 s（521 张量）、
+  text_encoder 67.7 s（386 张量）、vae 0.1 s（138 张量）。
+
+### 21.2 管线（`tinyinfer/image/z_image_synthesizer.py`）
+
+- 提示词模板 `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n`，Qwen2 BPE tokenizer
+  （`tokenizers.Tokenizer.from_file`，`add_special_tokens=False`），截断到 512 token，不 padding；
+- 初始噪声 `randn((1, 16, H/8, W/8), generator=CPU, dtype=fp32)`；宽高向下取整到 `vae_scale_factor * patch_size = 16`
+  的倍数；
+- FlowMatch Euler（静态 shift 3.0）：`sigmas = linspace(1, 1/n, n)` → `3s/(1+2s)` → 追加终止 0；
+  `t = sigma * 1000`，DiT 输入 `t_in = (1000 - t) / 1000`（模型内部乘 `t_scale=1000`）；
+  `latents = latents + (sigma_next - sigma) * (-pred)`（fp32 累加）；
+- 可选 CFG 分支（`guidance_scale > 0`）：`pred = pos + g * (pos - neg)`；`cfg_normalization > 0` 时把
+  `||pred||`（全局向量范数）裁剪到 `cfg_norm * ||pos||`；`cfg_truncation <= 1` 时当 `t_norm = t_in > cfg_truncation`
+  的早期步关闭 CFG（只算 pos）；`negative_prompt` 经同一模板编码；默认 `guidance_scale = 0`（Turbo，单次前向）；
+- 解码：`latents / 0.3611 + 0.1159` → VAE decode（bf16）→ `(x / 2 + 0.5).clamp(0, 1)` → 四舍五入 uint8 → PIL RGB；
+- 显存策略：W8A8 下文本塔 4.0 GiB、DiT 5.8 GiB、VAE 0.09 GiB；`offload=True`（默认）时文本塔与 DiT 常驻 CPU
+  内存、按阶段搬上 GPU，VAE 常驻显存；`_check_memory` 校验 `max(文本塔, DiT) + VAE <= 0.9 × 显存`；
+  预量化 checkpoint 由 `config.json` 的 `quantization` 自动识别，`quantization="w8a8"` 也可现场量化浮点 checkpoint；
+- `generate(prompt, height=1024, width=1024, seed=None, num_images=1, steps=None, guidance_scale=None,
+  negative_prompt=None, cfg_normalization=None, cfg_truncation=None, latents=None)` 返回 `list[PIL.Image]`（RGB），
+  第 i 张使用 `seed + i`；`steps` 覆盖默认步数（`<= 0` 报 ValueError）；`encode_prompt` / `sample_latents` /
+  `decode_latents` 可分段调用。
+
+### 21.3 服务端与 GUI
+
+- `POST /v1/images/generations` 新增 `steps: int | None` 扩展字段（覆盖默认去噪步数，Z-Image 默认 8；
+  Qwen-Image 固定 8 步，传入其他值返回 400）；空 prompt / 非法 size / 非法格式 / `n` 越界 / `steps <= 0` 返回 400；
+- `examples/run_image_server.py` 按 `config.json` 的 `model_type` 自动选择 `ZImageSynthesizer` /
+  `QwenImageSynthesizer`，新增 `--steps`（Qwen-Image 传入时报错退出）；其余参数（`--no-offload`、
+  `--no-kv-cache`、`--quantization`、`--seed` 等）沿用；
+- GUI：图像任务更名「图像生成」，默认路径 `D:/models/Z-Image-Turbo-tinyinfer-w8a8`，`load_model` 按
+  `model_type` 分发；新增高级字段 `steps`（默认去噪步数，留空用模型默认）与页面「去噪步数」输入框；
+  `local_image` 传递 `steps`，`remote_image` 仅在 `steps` 非空时写入请求体。
+
+### 21.4 验证结果（真实 checkpoint）
+
+- tiny 模型（fp32 CPU）与官方实现逐元素对照：DiT 与 diffusers `ZImageTransformer2DModel` 最大误差 3e-6
+  （cap 5 / 40、含 padding 与 3 轴 RoPE）；文本塔 2 层与 transformers `Qwen3Model` 的 `hidden_states[-2]`
+  最大误差 7e-8；VAE 解码器与 diffusers `AutoencoderKL` 最大误差 0.0；
+- 真实 checkpoint：VAE fp32 解码与 diffusers 余弦 > 0.99999、最大误差 < 5e-3；文本塔 2 层 fp32 切片与
+  transformers 3 层模型 `hidden_states[-2]` 余弦 > 0.99999、最大误差 < 5e-3；DiT 2 主层 + 1 noise/context
+  refiner fp32 切片与 diffusers 逐元素误差 < 2e-4（含 cap padding 与 image padding）；全量 W8A8 checkpoint
+  严格加载（DiT 273 + 文本塔 245 个量化线性层）；
+- 端到端（1024×1024、8 步、seed 42、prompt "A red apple on a wooden table, studio photo"）：提示词嵌入与
+  diffusers bf16 参考余弦 0.985，最终 latents 余弦 0.991，解码图像像素余弦 0.998（平均绝对差 0.023）；
+- 可选 CFG（256×256、4 步、seed 7、g=2.0、`cfg_normalization=1.0`、`cfg_truncation=0.6`）与 diffusers bf16
+  参考 latents 余弦 0.974；全模型 W8A8 随机高斯 caption 输入与 bf16 余弦 0.968（真实提示词下 latents 0.991）；
+- 生成图人工检查为干净写实的红苹果照片，W8A8 输出与 diffusers 参考图几乎一致。
+
+### 21.5 性能（RTX 3080 Ti 12GB，W8A8，8 步，offload，2 次取最优）
+
+| 分辨率 | 总耗时 | 文本编码 | 去噪 | VAE 解码 | 峰值显存 |
+|---|---|---|---|---|---|
+| 512×512 | 7.47 s | 2.71 s | 4.71 s | 0.06 s | 6.37 GiB |
+| 1024×1024 | 10.95 s | 2.58 s | 8.12 s | 0.25 s | 6.37 GiB |
+
+- 加载 2.6 s，加载后仅 VAE 常驻显存 0.10 GiB；峰值 6.37 GiB 出现在 DiT 阶段（5.8 GiB 权重 + 激活）；
+  阶段换入/换出使文本编码包含 4.0 GiB 权重 H2D 拷贝（约 2.6 s）；
+- 可选 CFG（512×512、g=2.0）去噪 5.67 s（相对无 CFG 4.71 s 约 +20%，每步多一次 DiT 前向），峰值显存不变；
+- 测试：`tests/test_z_image.py` 15 项（tiny DiT / 文本塔 / VAE 与 diffusers、transformers 对照、W8A8 现场
+  量化与预量化加载、转换器、合成器（含 steps / CFG 与 diffusers 参考循环对照）、HTTP 服务；真实 checkpoint
+  的 VAE / 文本塔 / DiT 切片 / 全量加载 / W8A8 精度 / 合成器与服务），`tests/test_gui.py` 新增 1 项
+  （图像 `steps` 本地与远程转发），`tests/test_qwen_image.py`、`tests/test_gui.py` 回归通过。

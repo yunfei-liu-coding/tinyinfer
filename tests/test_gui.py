@@ -279,3 +279,84 @@ def test_pi05_infer_fake(client, monkeypatch):
 
     response = client.post("/api/pi05/infer", json={"prompt": "pick", "state": [0.0] * 3, "main_image": image})
     assert response.status_code == 400
+
+
+def test_image_steps_local_and_remote(client, monkeypatch):
+    import asyncio
+
+    from PIL import Image
+
+    from gui.backend import local_image, remote_image
+
+    spec = backend.TASK_SPECS_BY_ID["image"]
+    assert any(field["key"] == "steps" for field in spec["fields"])
+
+    calls: list[dict] = []
+
+    class _FakeImageModel:
+        model_name = "fake-image"
+
+        def generate(self, prompt, *, height, width, seed, num_images, steps=None):
+            calls.append(
+                {"height": height, "width": width, "seed": seed, "num_images": num_images, "steps": steps}
+            )
+            return [Image.new("RGB", (width, height), (10, 20, 30))]
+
+    monkeypatch.setattr(backend, "_create_local_model", lambda task, cfg: _FakeImageModel())
+    response = client.post(
+        "/api/tasks/image/load",
+        json={"mode": "local", "config": {"model_path": "D:/fake", "device": "cpu"}},
+    )
+    assert response.status_code == 200, response.text
+    response = client.post(
+        "/api/image",
+        json={"prompt": "cat", "size": "32x32", "n": 1, "seed": 7, "steps": 4},
+    )
+    assert response.status_code == 200, response.text
+    assert calls[-1] == {"height": 32, "width": 32, "seed": 7, "num_images": 1, "steps": 4}
+    response = client.post("/api/image", json={"prompt": "cat", "size": "32x32", "n": 1})
+    assert response.status_code == 200, response.text
+    assert calls[-1]["steps"] is None
+
+    # local_image rejects empty prompts and forwards steps unchanged.
+    slot = backend.ModelManager().slots["image"]
+    slot.model = _FakeImageModel()
+    import gui.backend as backend_module
+
+    assert backend_module.local_image(slot, prompt="cat", size="32x32", n=1, seed=None, steps=3)
+    assert calls[-1]["steps"] == 3
+    with pytest.raises(ValueError):
+        local_image(slot, prompt="  ", size="32x32", n=1, seed=None)
+
+    # Remote proxy only sends steps when it is set.
+    sent: list[tuple[str, dict]] = []
+
+    class _FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"b64_json": "x"}]}
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json):
+            sent.append((url, json))
+            return _FakeResponse()
+
+    monkeypatch.setattr(backend_module.httpx, "AsyncClient", _FakeClient)
+    result = asyncio.run(
+        remote_image("http://127.0.0.1:8785", prompt="cat", size="32x32", n=1, seed=7, steps=3)
+    )
+    assert result == ["x"]
+    assert sent[-1][0] == "http://127.0.0.1:8785/v1/images/generations"
+    assert sent[-1][1]["steps"] == 3 and sent[-1][1]["seed"] == 7
+    asyncio.run(remote_image("http://127.0.0.1:8785", prompt="cat", size="32x32", n=1, seed=None))
+    assert "steps" not in sent[-1][1]

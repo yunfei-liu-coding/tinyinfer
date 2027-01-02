@@ -23,16 +23,47 @@ def get_model_class(model_type: str):
 
 
 def detect_checkpoint_quantization(model_path: str) -> str | None:
-    """Infer ``"w8a8"`` from a compressed-tensors int8 W8A8 ``config.json``."""
+    """Infer ``"w8a8"`` / ``"fp8"`` from a compressed-tensors ``config.json``."""
     with open(os.path.join(model_path, "config.json"), "r", encoding="utf-8") as f:
         qcfg = json.load(f).get("quantization_config")
     if not qcfg:
         return None
-    if qcfg.get("quant_method") != "compressed-tensors" or qcfg.get("format") != "int-quantized":
+    quant_method = qcfg.get("quant_method")
+    fmt = qcfg.get("format")
+    if quant_method == "fp8":
         raise ValueError(
-            f"unsupported checkpoint quantization: quant_method={qcfg.get('quant_method')!r}, "
-            f"format={qcfg.get('format')!r}"
+            "unsupported fp8 checkpoint layout (blockwise weight_scale_inv); need "
+            "compressed-tensors per-channel float-quantized fp8 with dynamic per-token activations"
         )
+    if quant_method != "compressed-tensors" or fmt not in ("int-quantized", "float-quantized"):
+        raise ValueError(
+            f"unsupported checkpoint quantization: quant_method={quant_method!r}, "
+            f"format={fmt!r}"
+        )
+    if fmt == "float-quantized":
+        for group in (qcfg.get("config_groups") or {}).values():
+            weights = group.get("weights") or {}
+            acts = group.get("input_activations") or {}
+            if (
+                weights.get("type") != "float"
+                or weights.get("num_bits") != 8
+                or not weights.get("symmetric", True)
+                or weights.get("strategy") != "channel"
+            ):
+                raise ValueError(
+                    "unsupported compressed-tensors fp8 weight quantization "
+                    "(need symmetric per-channel float8 e4m3)"
+                )
+            if acts and (
+                acts.get("type") != "float"
+                or acts.get("num_bits") != 8
+                or not acts.get("dynamic", False)
+                or acts.get("strategy") != "token"
+            ):
+                raise ValueError(
+                    "only dynamic per-token fp8 activation quantization is supported"
+                )
+        return "fp8"
     for group in (qcfg.get("config_groups") or {}).values():
         weights = group.get("weights") or {}
         acts = group.get("input_activations") or {}
@@ -52,7 +83,7 @@ def load_model(
 ) -> torch.nn.Module:
     """Build the model for ``model_path``, stream its weights and quantize if requested.
 
-    Pre-quantized compressed-tensors int8 checkpoints (int8 ``weight`` +
+    Pre-quantized compressed-tensors checkpoints (int8 or float8 ``weight`` +
     ``weight_scale``) are detected from ``config.json`` and loaded directly;
     any linear layer still stored in floating point is quantized on the fly.
     """
