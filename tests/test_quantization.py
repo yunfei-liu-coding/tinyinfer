@@ -40,6 +40,7 @@ from tinyinfer.utils.weights import iter_safetensors
 
 MODEL_PATH = os.environ.get("TINYINFER_MODEL_PATH", r"D:\models\Qwen3.5-4B")
 MODEL_PATH_W8A8 = os.environ.get("TINYINFER_W8A8_MODEL_PATH", r"D:\models\Qwen3.5-4B-W8A8")
+MODEL_PATH_FP8 = os.environ.get("TINYINFER_FP8_MODEL_PATH", r"D:\models\Qwen3.5-4B-FP8-dynamic")
 
 
 def _require_checkpoint() -> None:
@@ -62,6 +63,17 @@ def _require_w8a8_checkpoint() -> None:
         pytest.skip(f"w8a8 checkpoint not found: {MODEL_PATH_W8A8}")
     except ImportError:
         raise RuntimeError(f"w8a8 checkpoint not found: {MODEL_PATH_W8A8}") from None
+
+
+def _require_fp8_checkpoint() -> None:
+    if os.path.isdir(MODEL_PATH_FP8):
+        return
+    try:
+        import pytest
+
+        pytest.skip(f"fp8 checkpoint not found: {MODEL_PATH_FP8}")
+    except ImportError:
+        raise RuntimeError(f"fp8 checkpoint not found: {MODEL_PATH_FP8}") from None
 
 
 def _model_bytes(model: torch.nn.Module) -> int:
@@ -299,6 +311,126 @@ def test_w8a8_load_prequantized_checkpoint() -> None:
             torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-6)
 
 
+def _write_fp8_checkpoint(
+    src_dir: str, dst_dir: str, skip_quantize: tuple[str, ...] = ()
+) -> None:
+    """Write a compressed-tensors style FP8 copy of a tiny bf16 HF checkpoint."""
+    import json
+    import shutil
+
+    from safetensors.torch import load_file, save_file
+
+    os.makedirs(dst_dir, exist_ok=True)
+    state = load_file(os.path.join(src_dir, "model.safetensors"))
+    out = {}
+    for name, tensor in state.items():
+        if not _is_linear_weight(name, tensor) or any(key in name for key in skip_quantize):
+            out[name] = tensor
+            continue
+        weight = tensor.float().contiguous()
+        weight_q, weight_scale = tinyops.per_token_group_quant_fp8(
+            weight, group_size=weight.shape[1]
+        )
+        out[name] = weight_q
+        out[name[: -len(".weight")] + ".weight_scale"] = weight_scale.reshape(-1, 1)
+    save_file(out, os.path.join(dst_dir, "model.safetensors"))
+    with open(os.path.join(src_dir, "config.json"), encoding="utf-8") as f:
+        config = json.load(f)
+    config["quantization_config"] = {
+        "config_groups": {
+            "group_0": {
+                "format": "float-quantized",
+                "input_activations": {
+                    "dynamic": True,
+                    "num_bits": 8,
+                    "strategy": "token",
+                    "symmetric": True,
+                    "type": "float",
+                },
+                "output_activations": None,
+                "targets": ["Linear"],
+                "weights": {
+                    "dynamic": False,
+                    "num_bits": 8,
+                    "observer": "memoryless_minmax",
+                    "strategy": "channel",
+                    "symmetric": True,
+                    "type": "float",
+                },
+            }
+        },
+        "format": "float-quantized",
+        "ignore": ["lm_head"],
+        "quant_method": "compressed-tensors",
+    }
+    with open(os.path.join(dst_dir, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(config, f)
+    for extra in ("generation_config.json",):
+        if os.path.isfile(os.path.join(src_dir, extra)):
+            shutil.copy(os.path.join(src_dir, extra), os.path.join(dst_dir, extra))
+
+
+def test_fp8_load_prequantized_checkpoint() -> None:
+    hf_model = make_tiny_hf_model(seed=1)
+    prompt = torch.tensor([1, 5, 9, 3, 7, 2, 11, 4], dtype=torch.long)
+    with tempfile.TemporaryDirectory() as tmp:
+        bf16_dir = os.path.join(tmp, "bf16")
+        fp8_dir = os.path.join(tmp, "fp8")
+        hf_model.save_pretrained(bf16_dir)
+        _write_fp8_checkpoint(bf16_dir, fp8_dir)
+        config = ModelConfig.from_pretrained(bf16_dir)
+        assert detect_checkpoint_quantization(fp8_dir) == "fp8"
+
+        # fp8 checkpoint cannot be loaded into a float model
+        raw = Qwen3_5ForCausalLM(config, dtype=torch.float32)
+        weights = iter_safetensors(fp8_dir)
+        try:
+            raw.load_weights(weights)
+        except RuntimeError as exc:
+            assert "quantization='fp8'" in str(exc)
+        else:
+            raise AssertionError("fp8 checkpoint requires quantization='fp8'")
+        finally:
+            weights.close()
+            del raw
+            gc.collect()
+
+        pre = load_model(fp8_dir, device=torch.device("cpu"), dtype=torch.float32)
+        online = load_model(
+            bf16_dir, device=torch.device("cpu"), dtype=torch.float32, quantization="fp8"
+        )
+        ref = load_model(bf16_dir, device=torch.device("cpu"), dtype=torch.float32)
+        pre.eval()
+        online.eval()
+        ref.eval()
+        pre_linears = [m for m in pre.modules() if isinstance(m, LinearBase)]
+        assert len(pre_linears) == 10
+        for module in pre_linears:
+            assert module.is_quantized and module.weight is None
+            assert module.weight_q.dtype == torch.float8_e4m3fn
+            assert module.weight_scale.dtype == torch.float32
+            assert tuple(module.weight_q.shape) == (module.output_size, module.input_size)
+            assert tuple(module.weight_scale.shape) == (module.output_size,)
+        assert pre.embed_tokens.weight.dtype == torch.float32
+
+        ref_runner = ModelRunner(ref, config, max_seq_len=64, block_size=4, num_slots=1)
+        pre_runner = ModelRunner(pre, config, max_seq_len=64, block_size=4, num_slots=1)
+        on_runner = ModelRunner(online, config, max_seq_len=64, block_size=4, num_slots=1)
+        ref_logits, ref_tokens = _greedy(ref_runner, prompt, 4)
+        pre_logits, pre_tokens = _greedy(pre_runner, prompt, 4)
+        on_logits, _ = _greedy(on_runner, prompt, 4)
+        for a, b in zip(pre_logits, on_logits, strict=True):
+            torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-6)
+        _compare(
+            ref_logits,
+            pre_logits,
+            ref_tokens,
+            pre_tokens,
+            max_diff_limit=0.05,
+            cos_limit=0.999,
+        )
+
+
 def test_w8a8_load_mixed_checkpoint() -> None:
     """Checkpoints that quantize only some linears get the rest quantized on the fly."""
     hf_model = make_tiny_hf_model(seed=2)
@@ -492,17 +624,78 @@ def test_w8a8_prequantized_real_matches_onthefly() -> None:
     assert top1_match >= 12, top1_match
 
 
+def test_fp8_real_matches_bf16() -> None:
+    """RedHatAI Qwen3.5-4B-FP8-dynamic vs the bf16 checkpoint."""
+    _require_checkpoint()
+    _require_fp8_checkpoint()
+    if not torch.cuda.is_available():
+        try:
+            import pytest
+
+            pytest.skip("fp8 real test needs a GPU")
+        except ImportError:
+            return
+    from transformers import AutoTokenizer
+
+    device = torch.device("cuda:0")
+    dtype = torch.bfloat16
+    num_new = 8
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
+    prompt = tokenizer("The capital of France is", return_tensors="pt").input_ids[0].to(device)
+    config = ModelConfig.from_pretrained(MODEL_PATH)
+    assert detect_checkpoint_quantization(MODEL_PATH_FP8) == "fp8"
+
+    bf_model = load_model(MODEL_PATH, device=device, dtype=dtype)
+    bf_model.eval()
+    bf_bytes = _model_bytes(bf_model)
+    bf_runner = ModelRunner(bf_model, config, max_seq_len=512, block_size=16, num_slots=1)
+    bf_logits, bf_tokens = _greedy(bf_runner, prompt, num_new)
+    del bf_runner, bf_model
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    t0 = time.perf_counter()
+    fp8_model = load_model(MODEL_PATH_FP8, device=device, dtype=dtype)
+    fp8_model.eval()
+    load_s = time.perf_counter() - t0
+    fp8_bytes = _model_bytes(fp8_model)
+    fp8_runner = ModelRunner(fp8_model, config, max_seq_len=512, block_size=16, num_slots=1)
+    fp8_logits, fp8_tokens = _greedy(fp8_runner, prompt, num_new)
+    del fp8_runner, fp8_model
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    worst_diff, worst_cos, mismatches = _compare(
+        bf_logits,
+        fp8_logits,
+        bf_tokens,
+        fp8_tokens,
+        max_diff_limit=3.0,
+        cos_limit=0.98,
+    )
+    print(
+        f"fp8 real: load {load_s:.1f}s, bytes {bf_bytes / 2**30:.2f} GiB -> "
+        f"{fp8_bytes / 2**30:.2f} GiB, worst diff {worst_diff:.4f}, min cos {worst_cos:.6f}, "
+        f"token mismatches {mismatches}"
+    )
+    assert fp8_bytes < bf_bytes * 0.8, (fp8_bytes, bf_bytes)
+    assert mismatches == [], mismatches
+
+
 def main() -> None:
     test_w8a8_rejects_unknown_quantization()
     test_w8a8_mlp_fused_matches_unfused()
     test_w8a8_gdn_merged_projection_matches_unfused()
     test_w8a8_load_prequantized_checkpoint()
+    test_fp8_load_prequantized_checkpoint()
     test_w8a8_load_mixed_checkpoint()
     test_w8a8_synthetic_matches_bf16()
     if os.path.isdir(MODEL_PATH):
         test_w8a8_real_matches_bf16()
         if os.path.isdir(MODEL_PATH_W8A8):
             test_w8a8_prequantized_real_matches_onthefly()
+        if os.path.isdir(MODEL_PATH_FP8):
+            test_fp8_real_matches_bf16()
     else:
         print(f"checkpoint not found: {MODEL_PATH}")
     print("quantization OK")

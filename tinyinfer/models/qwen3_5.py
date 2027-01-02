@@ -64,9 +64,9 @@ def canonical_weight_name(name: str, tie_word_embeddings: bool) -> str | None:
 def _normalize_quantization(value: str | None) -> str | None:
     if value in (None, "", "none"):
         return None
-    if value == "w8a8":
+    if value in ("w8a8", "fp8"):
         return value
-    raise ValueError(f"unsupported quantization: {value!r} (supported: 'w8a8')")
+    raise ValueError(f"unsupported quantization: {value!r} (supported: 'w8a8', 'fp8')")
 
 
 class Qwen3_5MLP(nn.Module):
@@ -108,10 +108,22 @@ class Qwen3_5MLP(nn.Module):
         return self.down_proj.forward_quantized(activated_q, activated_scale, out_dtype=out_dtype)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self.gate_up_proj.is_quantized:
+        if self.gate_up_proj.is_quantized and self.gate_up_proj.quantization == "w8a8":
             # W8A8: one int8 GEMM over the merged gate|up weight, then fused SwiGLU + quant.
             x_q, x_scale = tinyops.quantize_per_token(hidden_states.contiguous())
             return self.forward_quantized(x_q, x_scale, hidden_states.dtype)
+        if self.gate_up_proj.is_quantized and self.gate_up_proj.quantization == "fp8":
+            # FP8: fused activation quant + merged gate|up GEMM + SwiGLU epilogue.
+            hidden = hidden_states.contiguous()
+            activated = tinyops.fp8_scaled_mm_quant_silu_mul(
+                hidden.reshape(-1, hidden.shape[-1]),
+                self.gate_up_proj.weight_q,
+                self.gate_up_proj.weight_scale,
+                self.gate_up_proj.bias,
+                out_dtype=hidden_states.dtype,
+            )
+            activated = activated.reshape(*hidden_states.shape[:-1], activated.shape[-1])
+            return self.down_proj(activated)
         gate_up = self.gate_up_proj(hidden_states)
         activated = tinyops.gated_activation(gate_up, "silu")
         return self.down_proj(activated)
@@ -129,6 +141,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.layer_type = config.layer_types[layer_id]
+        self.quantization = quantization
         if self.layer_type == "linear_attention":
             self.linear_attn = Qwen3_5GatedDeltaNet(
                 config, layer_id, dtype, device, quantization=quantization
@@ -154,6 +167,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         cos_sin: tuple[torch.Tensor, torch.Tensor],
         forward_batch: ForwardBatch,
         residual: torch.Tensor | None = None,
+        cos_sin_cache: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run one decoder layer, fusing residual adds with the next RMSNorm.
 
@@ -167,7 +181,11 @@ class Qwen3_5DecoderLayer(nn.Module):
             attn_quantized = self.linear_attn.in_proj_qkvz.is_quantized
         else:
             attn_quantized = self.self_attn.qkv_proj.is_quantized
-        mlp_quantized = self.mlp.gate_up_proj.is_quantized
+        # Fused norm+quant only applies to the int8 W8A8 path; FP8 quantizes
+        # activations inside each linear layer.
+        if self.quantization != "w8a8":
+            attn_quantized = False
+        mlp_quantized = self.mlp.gate_up_proj.is_quantized and self.quantization == "w8a8"
 
         x_q = x_scale = None
         if residual is None:
@@ -191,7 +209,13 @@ class Qwen3_5DecoderLayer(nn.Module):
             )
         else:
             attn_out = self.self_attn(
-                hidden_states, positions, cos_sin, forward_batch, x_q=x_q, x_scale=x_scale
+                hidden_states,
+                positions,
+                cos_sin,
+                forward_batch,
+                x_q=x_q,
+                x_scale=x_scale,
+                cos_sin_cache=cos_sin_cache,
             )
 
         if mlp_quantized:
@@ -352,13 +376,19 @@ class Qwen3_5ForCausalLM(BaseModel):
                 "first PP stage needs input_ids or input_embeds; other stages need pp_proxy_tensors"
             )
         cos_sin = self.rotary(positions, static=static_rope)
+        cos_sin_cache = self.rotary.cos_sin_cache
         # Full-attention layers append their (layer_id, k, v) here; the flush below
         # writes every layer's K/V into the paged cache with a single kernel launch.
         forward_batch.pending_kv = []
         residual: torch.Tensor | None = None
         for layer in self.layers:
             hidden_states, residual = layer(
-                hidden_states, positions, cos_sin, forward_batch, residual
+                hidden_states,
+                positions,
+                cos_sin,
+                forward_batch,
+                residual,
+                cos_sin_cache=cos_sin_cache,
             )
         pending = forward_batch.pending_kv
         forward_batch.pending_kv = None
@@ -371,7 +401,11 @@ class Qwen3_5ForCausalLM(BaseModel):
                 hidden_states = residual + hidden_states
             return PPProxyTensors({"hidden_states": hidden_states})
         assert self.norm is not None
-        lm_head_quantized = self.lm_head is not None and self.lm_head.is_quantized
+        lm_head_quantized = (
+            self.lm_head is not None
+            and self.lm_head.is_quantized
+            and self.quantization == "w8a8"
+        )
         if residual is None:
             # No local layers ran on this stage; normalize the input directly.
             if lm_head_quantized:

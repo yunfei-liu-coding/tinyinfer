@@ -4,7 +4,9 @@ Every layer degenerates to the plain replicated module when ``tp_size == 1``.
 With ``quantization="w8a8"`` a linear layer stores its weights as symmetric
 per-output-channel int8 (``weight_q`` / ``weight_scale``) after
 :meth:`LinearBase.quantize_weights` and quantizes activations per token before
-each ``tinyops.linear_w8a8`` call.
+each ``tinyops.linear_w8a8`` call. With ``quantization="fp8"`` weights are
+symmetric per-output-channel float8 E4M3FN and activations are quantized
+dynamically per token before each ``tinyops.fp8_scaled_mm`` call.
 """
 from __future__ import annotations
 
@@ -74,31 +76,45 @@ class LinearBase(nn.Module):
     def is_quantized(self) -> bool:
         return self.weight_q is not None
 
-    def _init_quantized_buffers(self) -> None:
-        """Allocate int8 weight buffers for a pre-quantized checkpoint layer."""
-        if self.quantization != "w8a8":
+    def _init_quantized_buffers(self, weight_dtype: torch.dtype) -> None:
+        """Allocate quantized weight buffers for a pre-quantized checkpoint layer."""
+        expected = {torch.int8: "w8a8", torch.float8_e4m3fn: "fp8"}.get(weight_dtype)
+        if expected is None:
+            raise ValueError(f"unsupported quantized weight dtype: {weight_dtype}")
+        if self.quantization != expected:
             raise RuntimeError(
-                "checkpoint contains int8 weights; build the model with quantization='w8a8'"
+                f"checkpoint contains {expected} weights; build the model with quantization={expected!r}"
             )
         if self.is_quantized:
+            if self.weight_q.dtype != weight_dtype:
+                raise ValueError(
+                    f"cannot load {weight_dtype} weights into a {self.weight_q.dtype} layer"
+                )
             return
         self.weight_q = torch.empty(
-            self.output_size, self.input_size, dtype=torch.int8, device=self._device
+            self.output_size, self.input_size, dtype=weight_dtype, device=self._device
         )
         self.weight_scale = torch.empty(self.output_size, dtype=torch.float32, device=self._device)
         self.weight = None
 
     def _prepare_weight_tensor(self, loaded_weight: torch.Tensor) -> torch.Tensor:
-        """Return the destination tensor for a checkpoint ``weight`` (float or int8)."""
-        if loaded_weight.dtype == torch.int8:
-            self._init_quantized_buffers()
+        """Return the destination tensor for a checkpoint ``weight`` (float or quantized)."""
+        if loaded_weight.dtype in (torch.int8, torch.float8_e4m3fn):
+            self._init_quantized_buffers(loaded_weight.dtype)
             return self.weight_q
         if self.is_quantized:
             raise ValueError("cannot load a floating-point weight into a quantized layer")
         return self.weight.data
 
     def _prepare_scale_tensor(self) -> torch.Tensor:
-        self._init_quantized_buffers()
+        if self.quantization == "fp8":
+            self._init_quantized_buffers(torch.float8_e4m3fn)
+        elif self.quantization == "w8a8":
+            self._init_quantized_buffers(torch.int8)
+        else:
+            raise RuntimeError(
+                "checkpoint contains quantized weights; build the model with quantization='w8a8' or 'fp8'"
+            )
         return self.weight_scale
 
     @staticmethod
@@ -113,15 +129,34 @@ class LinearBase(nn.Module):
 
     @torch.no_grad()
     def quantize_weights(self) -> None:
-        """Convert ``weight`` to per-output-channel int8 (w8a8 mode) and free bf16."""
-        if self.quantization != "w8a8" or self.is_quantized:
+        """Convert ``weight`` to int8 (w8a8) or float8 (fp8) per-output-channel and free bf16."""
+        if self.quantization not in ("w8a8", "fp8") or self.is_quantized:
             return
         if self.weight is None:
             raise RuntimeError("quantize_weights() called before loading weights")
-        weight_q, weight_scale = tinyops.quantize_per_channel(self.weight.data.contiguous())
-        self.weight_q = weight_q
-        self.weight_scale = weight_scale
+        if self.quantization == "fp8":
+            weight = self.weight.data.contiguous()
+            weight_q, weight_scale = tinyops.per_token_group_quant_fp8(
+                weight, group_size=weight.shape[1]
+            )
+            self.weight_q = weight_q
+            self.weight_scale = weight_scale.reshape(-1)
+        else:
+            weight_q, weight_scale = tinyops.quantize_per_channel(self.weight.data.contiguous())
+            self.weight_q = weight_q
+            self.weight_scale = weight_scale
         self.weight = None
+
+    def _apply_linear_fp8(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+        x_2d = x.contiguous().reshape(-1, self.input_size)
+        out = tinyops.fp8_scaled_mm_quant(
+            x_2d,
+            self.weight_q,
+            self.weight_scale,
+            bias,
+            out_dtype=x.dtype,
+        )
+        return out.reshape(*x.shape[:-1], self.output_size)
 
     def _apply_linear(
         self, x: torch.Tensor, bias: torch.Tensor | None | object = _SELF_BIAS
@@ -129,6 +164,8 @@ class LinearBase(nn.Module):
         if bias is _SELF_BIAS:
             bias = self.bias
         if self.is_quantized:
+            if self.quantization == "fp8":
+                return self._apply_linear_fp8(x, bias)
             x_q, x_scale = tinyops.quantize_per_token(x.contiguous())
             return tinyops.linear_w8a8(
                 x_q,

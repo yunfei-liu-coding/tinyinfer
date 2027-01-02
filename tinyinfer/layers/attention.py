@@ -189,6 +189,7 @@ class Qwen3_5Attention(nn.Module):
         self.num_heads = config.num_attention_heads // self.tp_size
         self.num_kv_heads = config.num_key_value_heads // self.tp_size
         self.head_dim = config.head_dim
+        self.rotary_dim = config.rotary_dim
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.attn_output_gate = config.attn_output_gate
@@ -221,6 +222,7 @@ class Qwen3_5Attention(nn.Module):
         *,
         x_q: torch.Tensor | None = None,
         x_scale: torch.Tensor | None = None,
+        cos_sin_cache: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.kv_pool is None:
             raise RuntimeError("KV cache pool is not bound; call model.bind_cache() first")
@@ -231,29 +233,60 @@ class Qwen3_5Attention(nn.Module):
             )
         else:
             qkv = self.qkv_proj(hidden_states)
-        if self.attn_output_gate:
-            q_gate, k, v = qkv.split((2 * self.q_size, self.kv_size, self.kv_size), dim=-1)
-            q, gate = q_gate.view(num_tokens, self.num_heads, 2 * self.head_dim).chunk(2, dim=-1)
-            gate = gate.reshape(num_tokens, self.q_size).contiguous()
+        if (
+            self.attn_output_gate
+            and cos_sin_cache is not None
+            and cos_sin_cache.numel() > 0
+        ):
+            # Fused q/k GemmaRMSNorm + partial RoPE + gate split on the merged
+            # qkv projection slices (no intermediate copies).
+            q_gate = qkv[:, : 2 * self.q_size]
+            k_in = qkv[:, 2 * self.q_size : 2 * self.q_size + self.kv_size]
+            v = qkv[:, 2 * self.q_size + self.kv_size :]
+            q, k, gate = tinyops.fused_qk_gemma_rmsnorm_rope_gate(
+                q_gate,
+                k_in,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                cos_sin_cache,
+                positions,
+                self.q_norm.eps,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.rotary_dim,
+                has_gate=True,
+            )
+            q = q.view(num_tokens, self.num_heads, self.head_dim)
+            k = k.view(num_tokens, self.num_kv_heads, self.head_dim)
+            gate = gate.reshape(num_tokens, self.q_size)
+            v = v.reshape(num_tokens, self.num_kv_heads, self.head_dim).contiguous()
         else:
-            q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
-            gate = None
+            if self.attn_output_gate:
+                q_gate, k, v = qkv.split((2 * self.q_size, self.kv_size, self.kv_size), dim=-1)
+                q, gate = q_gate.view(num_tokens, self.num_heads, 2 * self.head_dim).chunk(
+                    2, dim=-1
+                )
+                gate = gate.reshape(num_tokens, self.q_size).contiguous()
+            else:
+                q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
+                gate = None
 
-        q = self.q_norm(q.reshape(num_tokens * self.num_heads, self.head_dim)).view(
-            num_tokens, self.num_heads, self.head_dim
-        )
-        k = self.k_norm(k.reshape(num_tokens * self.num_kv_heads, self.head_dim)).view(
-            num_tokens, self.num_kv_heads, self.head_dim
-        )
-        v = v.reshape(num_tokens, self.num_kv_heads, self.head_dim).contiguous()
+            q = self.q_norm(q.reshape(num_tokens * self.num_heads, self.head_dim)).view(
+                num_tokens, self.num_heads, self.head_dim
+            )
+            k = self.k_norm(k.reshape(num_tokens * self.num_kv_heads, self.head_dim)).view(
+                num_tokens, self.num_kv_heads, self.head_dim
+            )
+            v = v.reshape(num_tokens, self.num_kv_heads, self.head_dim).contiguous()
 
-        cos, sin = cos_sin
-        q, k = tinyops.apply_rope(q, k, cos, sin)
+            cos, sin = cos_sin
+            q, k = tinyops.apply_rope(q, k, cos, sin)
         attn_out = self.attn_backend.forward(
             q, k, v, self.layer_id, positions, forward_batch, self.kv_pool
         )
         attn_out = attn_out.reshape(num_tokens, self.q_size).contiguous()
-        if self.o_proj.is_quantized:
+        if self.o_proj.is_quantized and self.o_proj.quantization == "w8a8":
             # Fuse the output gate with the o_proj input quantization.
             if gate is not None:
                 q, scale = tinyops.sigmoid_gate_mul_quant(attn_out, gate)

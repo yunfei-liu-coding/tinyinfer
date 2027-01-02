@@ -36,6 +36,11 @@ class RotaryEmbedding(nn.Module):
             torch.empty(0, rotary_dim, dtype=torch.float32, device=device),
             persistent=False,
         )
+        self.register_buffer(
+            "cos_sin_cache",
+            torch.empty(0, rotary_dim, dtype=torch.float32, device=device),
+            persistent=False,
+        )
 
     @torch.no_grad()
     def _build_cache(self, length: int) -> None:
@@ -44,6 +49,10 @@ class RotaryEmbedding(nn.Module):
         emb = torch.cat((freqs, freqs), dim=-1)
         self.cos_cache = emb.cos().contiguous()
         self.sin_cache = emb.sin().contiguous()
+        half = self.rotary_dim // 2
+        self.cos_sin_cache = torch.cat(
+            (self.cos_cache[:, :half], self.sin_cache[:, :half]), dim=-1
+        ).contiguous()
 
     @torch.no_grad()
     def ensure_capacity(self, length: int) -> None:

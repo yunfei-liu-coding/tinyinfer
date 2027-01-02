@@ -197,7 +197,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return buf
 
     def _merge_quantized_proj(self) -> None:
-        """Pack the quantized qkvz and ba projections into one int8 weight buffer."""
+        """Pack the quantized qkvz and ba projections into one weight buffer (int8 or fp8)."""
         qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
         assert qkvz.weight_q is not None and ba.weight_q is not None
         assert qkvz.weight_scale is not None and ba.weight_scale is not None
@@ -502,22 +502,33 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise RuntimeError("GDN state pool is not bound; call model.bind_cache() first")
         num_tokens = hidden_states.shape[0]
         if self.in_proj_qkvz.is_quantized:
-            # W8A8: one quantize + one int8 GEMM serves both qkvz and ba.
+            # One activation quantization + one GEMM serves both qkvz and ba.
             if self._merged_weight_q is None:
                 self._merge_quantized_proj()
-            if x_q is None or x_scale is None:
-                x_q, x_scale = tinyops.quantize_per_token(hidden_states.contiguous())
-            merged = tinyops.linear_w8a8(
-                x_q,
-                x_scale,
-                self._merged_weight_q,
-                self._merged_weight_scale,
-                None,
-                out_dtype=hidden_states.dtype,
-                out=self._merged_out_buffer(
-                    num_tokens, hidden_states.dtype, hidden_states.device
-                ),
-            )
+            if self.in_proj_qkvz.quantization == "w8a8":
+                if x_q is None or x_scale is None:
+                    x_q, x_scale = tinyops.quantize_per_token(hidden_states.contiguous())
+                merged = tinyops.linear_w8a8(
+                    x_q,
+                    x_scale,
+                    self._merged_weight_q,
+                    self._merged_weight_scale,
+                    None,
+                    out_dtype=hidden_states.dtype,
+                    out=self._merged_out_buffer(
+                        num_tokens, hidden_states.dtype, hidden_states.device
+                    ),
+                )
+            else:
+                hidden_size = self.in_proj_qkvz.input_size
+                x_2d = hidden_states.contiguous().reshape(-1, hidden_size)
+                merged = tinyops.fp8_scaled_mm_quant(
+                    x_2d,
+                    self._merged_weight_q,
+                    self._merged_weight_scale,
+                    None,
+                    out_dtype=hidden_states.dtype,
+                )
             qkvz = merged[:, : self._qkvz_rows]
             ba = merged[:, self._qkvz_rows :]
         else:
@@ -753,7 +764,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             slots = forward_batch.req_slots[num_decode:].to(torch.int64)
             rec_state[slots] = output_state
 
-        if self.out_proj.is_quantized:
+        if self.out_proj.is_quantized and self.out_proj.quantization == "w8a8":
             # Fuse the gated norm with the out_proj input quantization: norm per
             # head over head_v_dim, per-token scale over the flattened value_dim.
             q, scale = self.norm.forward_quant(out, z)
