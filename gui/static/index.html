@@ -22,6 +22,7 @@
       <button class="nav-item" data-page="tts">语音合成</button>
       <button class="nav-item" data-page="ocr">OCR 识别</button>
       <button class="nav-item" data-page="image">图像生成</button>
+      <button class="nav-item" data-page="video">视频生成</button>
       <button class="nav-item" data-page="vla">VLA 策略</button>
       <button class="nav-item" data-page="models">模型管理</button>
     </nav>
@@ -253,6 +254,66 @@
         </div>
       </div>
       <div id="img-gallery" class="gallery"></div>
+    </section>
+
+    <!-- 视频生成 -->
+    <section id="page-video" class="page">
+      <div id="video-model" class="model-bar-wrap"></div>
+      <div class="card">
+        <label class="block">提示词
+          <textarea id="vid-prompt" rows="3" placeholder="描述要生成的视频画面..."></textarea>
+        </label>
+        <div class="form-grid">
+          <label>尺寸（宽 × 高）
+            <select id="vid-size">
+              <option value="1280x704" selected>1280 × 704（720p 横屏）</option>
+              <option value="704x1280">704 × 1280（竖屏）</option>
+              <option value="832x480">832 × 480（480p 横屏）</option>
+              <option value="480x832">480 × 832（竖屏）</option>
+              <option value="custom">自定义 WxH</option>
+            </select>
+          </label>
+          <label id="vid-custom-wrap" hidden>自定义尺寸
+            <input id="vid-custom" placeholder="1280x704">
+          </label>
+          <label>帧数
+            <input id="vid-frames" type="number" value="81" min="1" step="4">
+          </label>
+          <label>去噪步数
+            <input id="vid-steps" type="number" placeholder="默认 50" min="1">
+          </label>
+          <label>CFG（guidance_scale）
+            <input id="vid-cfg" type="number" value="5.0" step="0.1" min="1">
+          </label>
+          <label>seed
+            <input id="vid-seed" type="number" placeholder="随机">
+          </label>
+          <label class="full">负面提示词（可选）
+            <input id="vid-negative" placeholder="留空使用默认（空字符串）">
+          </label>
+        </div>
+        <div class="row">
+          <button id="vid-run" class="btn primary">生成视频</button>
+          <span id="vid-status" class="muted small"></span>
+        </div>
+      </div>
+      <div id="vid-result" class="hidden">
+        <div class="card">
+          <div class="row space-between">
+            <h3>视频预览</h3>
+            <div class="row">
+              <a id="vid-download-mp4" class="btn ghost small" download="wan22_video.mp4">下载 MP4</a>
+              <a id="vid-download-zip" class="btn ghost small" download="wan22_frames.zip">下载全部帧 (ZIP)</a>
+            </div>
+          </div>
+          <video id="vid-player" class="video-player" controls loop playsinline muted></video>
+          <div id="vid-meta" class="row"></div>
+        </div>
+        <div class="card">
+          <h3>联系表</h3>
+          <img id="vid-sheet" class="preview" alt="联系表">
+        </div>
+      </div>
     </section>
 
     <!-- VLA -->

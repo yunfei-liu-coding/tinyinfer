@@ -8,6 +8,7 @@ const STORAGE_KEY = 'tinyinfer_gui_v1';
 const state = {
   tasks: [],
   taskMap: {},
+  system: null,
   page: 'chat',
   asrTask: 'qwen3_asr',
   ttsTask: 'qwen3_tts',
@@ -122,6 +123,7 @@ const PAGE_TITLES = {
   tts: '语音合成',
   ocr: 'OCR 识别',
   image: '图像生成',
+  video: '视频生成',
   vla: 'VLA 策略',
   models: '模型管理',
 };
@@ -172,6 +174,7 @@ async function updateGpuInfo() {
   if (!box) return;
   try {
     const info = await apiJson('/api/system');
+    state.system = info;
     if (!info.cuda || !info.devices || !info.devices.length) {
       box.textContent = '未检测到 CUDA 设备';
       return;
@@ -193,6 +196,7 @@ function renderModelBars() {
   renderModelBar('tts-model', state.ttsTask);
   renderModelBar('ocr-model', 'ocr');
   renderModelBar('image-model', 'image');
+  renderModelBar('video-model', 'video');
   renderModelBar('vla-model', 'pi05');
   updateSegmented('#asr-task-tabs', state.asrTask);
   updateSegmented('#tts-task-tabs', state.ttsTask);
@@ -224,8 +228,9 @@ function renderModelBar(containerId, taskId) {
     </div>`;
   const bar = container.firstElementChild;
   const panel = $('.config-panel', bar);
-  $('[data-act="config"]', bar).addEventListener('click', () => {
+  $('[data-act="config"]', bar).addEventListener('click', async () => {
     if (panel.classList.contains('hidden')) {
+      if (!state.system) await updateGpuInfo();
       renderConfigPanel(panel, taskId);
       panel.classList.remove('hidden');
     } else {
@@ -235,11 +240,36 @@ function renderModelBar(containerId, taskId) {
   $('[data-act="unload"]', bar).addEventListener('click', () => unloadTask(taskId));
 }
 
+function deviceOptions(current) {
+  const options = [];
+  const devices = (state.system && state.system.devices) || [];
+  for (const dev of devices) {
+    const shortName = String(dev.name || '').replace(/^NVIDIA\s+/i, '');
+    options.push([
+      `cuda:${dev.index}`,
+      `GPU ${dev.index}: ${shortName}（${dev.total_gb} GB，空闲 ${dev.free_gb} GB）`,
+    ]);
+  }
+  options.push(['cpu', 'CPU']);
+  if (current && !options.some(([val]) => val === current)) {
+    options.unshift([current, `${current}（当前配置）`]);
+  }
+  return options;
+}
+
 function fieldHtml(taskId, field, saved) {
   const key = field.key;
   const value = Object.prototype.hasOwnProperty.call(saved, key) ? saved[key] : field.default;
   const id = `cfg-${taskId}-${key}`;
   const help = field.help ? `<span class="config-hint">${escapeHtml(field.help)}</span>` : '';
+  if (key === 'device') {
+    const current = value === null || value === undefined ? '' : String(value);
+    const options = deviceOptions(current).map(([val, label]) => {
+      const selected = val === current ? 'selected' : '';
+      return `<option value="${escapeHtml(val)}" ${selected}>${escapeHtml(label)}</option>`;
+    }).join('');
+    return `<label>${escapeHtml(field.label)}<select id="${id}" data-key="${escapeHtml(key)}">${options}</select>${help}</label>`;
+  }
   if (field.type === 'bool') {
     return `<label class="inline-check"><input type="checkbox" id="${id}" data-key="${escapeHtml(key)}" ${value ? 'checked' : ''}> ${escapeHtml(field.label)}</label>`;
   }
@@ -1059,6 +1089,67 @@ function bindImage() {
   });
 }
 
+/* ------------------------------------------------------------------ video */
+
+function bindVideo() {
+  $('#vid-size').addEventListener('change', () => {
+    const isCustom = $('#vid-size').value === 'custom';
+    $('#vid-custom-wrap').classList.toggle('hidden', !isCustom);
+  });
+  $('#vid-run').addEventListener('click', async () => {
+    const prompt = $('#vid-prompt').value.trim();
+    if (!prompt) {
+      toast('请输入提示词', 'err');
+      return;
+    }
+    const size = $('#vid-size').value === 'custom' ? $('#vid-custom').value.trim() : $('#vid-size').value;
+    const body = {
+      prompt,
+      size: size || '1280x704',
+      num_frames: parseOptionalInt($('#vid-frames').value) ?? 81,
+      steps: parseOptionalInt($('#vid-steps').value),
+      seed: parseOptionalInt($('#vid-seed').value),
+      guidance_scale: parseOptionalFloat($('#vid-cfg').value),
+      negative_prompt: $('#vid-negative').value.trim() || null,
+    };
+    const button = $('#vid-run');
+    const status = $('#vid-status');
+    button.disabled = true;
+    status.textContent = '生成中（1280×704 / 81 帧约需 7 分钟）...';
+    try {
+      const data = await apiJson('/api/video', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const player = $('#vid-player');
+      player.src = data.video_url;
+      player.load();
+      $('#vid-sheet').src = data.contact_sheet_url;
+      $('#vid-download-mp4').href = data.video_url;
+      const zipLink = $('#vid-download-zip');
+      if (data.frames_zip_url) {
+        zipLink.href = data.frames_zip_url;
+        zipLink.classList.remove('hidden');
+      } else {
+        zipLink.classList.add('hidden');
+      }
+      $('#vid-meta').innerHTML = `
+        <span class="meta-chip">尺寸 <b>${data.width} × ${data.height}</b></span>
+        <span class="meta-chip">帧数 <b>${data.num_frames}</b></span>
+        <span class="meta-chip">帧率 <b>${data.fps} fps</b></span>
+        <span class="meta-chip">耗时 <b>${Number(data.elapsed || 0).toFixed(1)} s</b></span>`;
+      $('#vid-result').classList.remove('hidden');
+      status.textContent = `完成 · ${Number(data.elapsed || 0).toFixed(1)} s`;
+    } catch (err) {
+      status.textContent = `失败: ${err.message || err}`;
+      toast(`生成失败: ${err.message || err}`, 'err');
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
 /* ------------------------------------------------------------------ VLA */
 
 function bindVla() {
@@ -1220,6 +1311,7 @@ async function init() {
   bindTts();
   bindOcr();
   bindImage();
+  bindVideo();
   bindVla();
   bindModels();
   try {

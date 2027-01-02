@@ -14,8 +14,12 @@ import gc
 import io
 import json
 import os
+import shutil
+import tempfile
 import threading
 import time
+import uuid
+import zipfile
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -31,6 +35,11 @@ CHAT_TASK = "chat"
 
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 MAX_IMAGE_BYTES = 50 * 1024 * 1024
+
+# Video jobs (mp4 / contact sheet / frame PNGs) are written here and served
+# read-only under ``/api/video/jobs``; only the most recent job is kept.
+VIDEO_JOB_ROOT = os.path.join(tempfile.gettempdir(), "tinyinfer_gui_video")
+VIDEO_FPS = 24
 
 
 class ServiceError(Exception):
@@ -162,6 +171,14 @@ def _chat_fields() -> list[dict[str, Any]]:
             "int8",
             advanced=True,
         ),
+    ]
+
+
+def _video_fields() -> list[dict[str, Any]]:
+    return _common_fields("D:/models/Wan2.2-TI2V-5B-tinyinfer-w8a8") + [
+        _bool("offload", "阶段换入/换出（省显存）", True, advanced=True),
+        _int("steps", "默认去噪步数", None, optional=True, advanced=True, help="留空用模型默认（50）"),
+        _int("seed", "默认 seed", None, optional=True, advanced=True),
     ]
 
 
@@ -322,6 +339,16 @@ def _build_task_specs() -> list[dict[str, Any]]:
                 _int("steps", "默认去噪步数", None, optional=True, advanced=True, help="留空用模型默认（Z-Image 默认 8）"),
                 _int("seed", "默认 seed", None, optional=True, advanced=True),
             ],
+            "capabilities": {},
+        },
+        {
+            "id": "video",
+            "name": "视频生成",
+            "category": "video",
+            "description": "Wan2.2-TI2V-5B 文生视频（W8A8 UMT5 + W8A8 DiT + bf16 VAE，MP4 24fps）",
+            "remote_url": "http://127.0.0.1:8786",
+            "remote_health": "/health",
+            "fields": _video_fields(),
             "capabilities": {},
         },
         {
@@ -575,6 +602,23 @@ def _create_local_model(task: str, cfg: dict[str, Any]) -> Any:
             served_model_name=served,
             seed=cfg.get("seed"),
             use_kv_cache=bool(cfg.get("use_kv_cache", True)),
+            offload=bool(cfg.get("offload", True)),
+        )
+    if task == "video":
+        with open(os.path.join(model_path, "config.json"), "r", encoding="utf-8") as f:
+            model_type = json.load(f).get("model_type", "wan2_2")
+        if model_type != "wan2_2":
+            raise ServiceError(f"不支持的视频模型 model_type: {model_type!r}")
+        from tinyinfer.video.wan2_2_synthesizer import Wan22Synthesizer
+
+        return Wan22Synthesizer(
+            model_path,
+            device=device,
+            dtype=dtype,
+            quantization=quant,
+            served_model_name=served,
+            seed=cfg.get("seed"),
+            num_inference_steps=cfg.get("steps"),
             offload=bool(cfg.get("offload", True)),
         )
     if task == "pi05":
@@ -958,6 +1002,90 @@ def local_image(
     return [_encode_png_b64(image) for image in images]
 
 
+def _reset_video_job_root() -> str:
+    """Drop previous video jobs and create a fresh job directory."""
+    os.makedirs(VIDEO_JOB_ROOT, exist_ok=True)
+    for name in os.listdir(VIDEO_JOB_ROOT):
+        path = os.path.join(VIDEO_JOB_ROOT, name)
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+        except OSError:
+            pass
+    job_id = uuid.uuid4().hex[:12]
+    os.makedirs(os.path.join(VIDEO_JOB_ROOT, job_id), exist_ok=True)
+    return job_id
+
+
+def _video_job_payload(
+    job_id: str, *, num_frames: int, width: int, height: int, has_zip: bool
+) -> dict[str, Any]:
+    base = f"/api/video/jobs/{job_id}"
+    return {
+        "job_id": job_id,
+        "num_frames": num_frames,
+        "width": width,
+        "height": height,
+        "fps": VIDEO_FPS,
+        "video_url": f"{base}/preview.mp4",
+        "contact_sheet_url": f"{base}/contact_sheet.png",
+        "frames_zip_url": f"{base}/frames.zip" if has_zip else None,
+    }
+
+
+def local_video(
+    slot: Slot,
+    *,
+    prompt: str,
+    size: str,
+    num_frames: int,
+    seed: int | None,
+    steps: int | None,
+    guidance_scale: float | None,
+    negative_prompt: str | None,
+) -> dict[str, Any]:
+    from tinyinfer.server.image_http import parse_size
+    from tinyinfer.server.video_http import build_contact_sheet, encode_mp4
+
+    if not prompt.strip():
+        raise ValueError("提示词不能为空")
+    if int(num_frames) < 1:
+        raise ValueError("帧数需要 >= 1")
+    height, width = parse_size(size)
+    with slot.lock:
+        frames = slot.model.generate(
+            prompt,
+            height=height,
+            width=width,
+            num_frames=int(num_frames),
+            seed=seed,
+            steps=steps,
+            guidance_scale=guidance_scale,
+            negative_prompt=negative_prompt,
+        )
+    if not frames:
+        raise ValueError("模型没有返回任何帧")
+    job_id = _reset_video_job_root()
+    job_dir = os.path.join(VIDEO_JOB_ROOT, job_id)
+    frame_width, frame_height = frames[0].size
+    frame_names = []
+    for index, frame in enumerate(frames):
+        name = f"frame_{index:03d}.png"
+        frame.save(os.path.join(job_dir, name), format="PNG", compress_level=1)
+        frame_names.append(name)
+    build_contact_sheet(frames).save(os.path.join(job_dir, "contact_sheet.png"))
+    with open(os.path.join(job_dir, "preview.mp4"), "wb") as f:
+        f.write(encode_mp4(frames, fps=VIDEO_FPS))
+    with zipfile.ZipFile(os.path.join(job_dir, "frames.zip"), "w", zipfile.ZIP_STORED) as archive:
+        for name in frame_names:
+            archive.write(os.path.join(job_dir, name), name)
+    return _video_job_payload(
+        job_id, num_frames=len(frames), width=frame_width, height=frame_height, has_zip=True
+    )
+
+
 def local_pi05(
     slot: Slot,
     *,
@@ -1128,6 +1256,60 @@ async def remote_image(
     _raise_for_remote(resp)
     payload = resp.json()
     return [item["b64_json"] for item in payload.get("data", []) if item.get("b64_json")]
+
+
+async def remote_video(
+    base_url: str,
+    *,
+    prompt: str,
+    size: str,
+    num_frames: int,
+    seed: int | None,
+    steps: int | None,
+    guidance_scale: float | None,
+    negative_prompt: str | None,
+) -> dict[str, Any]:
+    if not prompt.strip():
+        raise ValueError("提示词不能为空")
+    if int(num_frames) < 1:
+        raise ValueError("帧数需要 >= 1")
+    body: dict[str, Any] = {
+        "prompt": prompt,
+        "size": size,
+        "num_frames": int(num_frames),
+        "response_format": "json",
+        "seed": seed,
+    }
+    if steps is not None:
+        body["steps"] = int(steps)
+    if guidance_scale is not None:
+        body["guidance_scale"] = float(guidance_scale)
+    if negative_prompt:
+        body["negative_prompt"] = negative_prompt
+    try:
+        async with httpx.AsyncClient(timeout=3600.0) as client:
+            resp = await client.post(f"{base_url}/v1/videos/generations", json=body)
+    except httpx.HTTPError as exc:
+        raise ServiceError(f"连接远程服务失败: {type(exc).__name__}: {exc}", 502) from exc
+    _raise_for_remote(resp)
+    items = resp.json().get("data") or []
+    item = items[0] if items else {}
+    if not item.get("b64_json"):
+        raise ServiceError("远程服务没有返回视频数据", 502)
+    job_id = _reset_video_job_root()
+    job_dir = os.path.join(VIDEO_JOB_ROOT, job_id)
+    with open(os.path.join(job_dir, "preview.mp4"), "wb") as f:
+        f.write(base64.b64decode(item["b64_json"]))
+    if item.get("contact_sheet"):
+        with open(os.path.join(job_dir, "contact_sheet.png"), "wb") as f:
+            f.write(base64.b64decode(item["contact_sheet"]))
+    return _video_job_payload(
+        job_id,
+        num_frames=int(item.get("num_frames") or num_frames),
+        width=int(item.get("width") or 0),
+        height=int(item.get("height") or 0),
+        has_zip=False,
+    )
 
 
 async def remote_pi05(

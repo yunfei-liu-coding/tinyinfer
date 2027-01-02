@@ -72,7 +72,7 @@ def test_tasks_and_static(client):
     tasks = response.json()["tasks"]
     assert [task["id"] for task in tasks] == [
         "chat", "whisper", "paraformer", "qwen3_asr", "f5_tts", "cosyvoice2",
-        "qwen3_tts", "ocr", "image", "pi05",
+        "qwen3_tts", "ocr", "image", "video", "pi05",
     ]
     assert all(task["fields"] for task in tasks)
     assert client.get("/").status_code == 200
@@ -360,3 +360,158 @@ def test_image_steps_local_and_remote(client, monkeypatch):
     assert sent[-1][1]["steps"] == 3 and sent[-1][1]["seed"] == 7
     asyncio.run(remote_image("http://127.0.0.1:8785", prompt="cat", size="32x32", n=1, seed=None))
     assert "steps" not in sent[-1][1]
+
+
+def test_video_local_and_remote(client, monkeypatch):
+    import asyncio
+    import base64
+    import zipfile
+
+    from PIL import Image
+
+    from gui.backend import local_video, remote_video
+
+    spec = backend.TASK_SPECS_BY_ID["video"]
+    keys = {field["key"] for field in spec["fields"]}
+    assert {"model_path", "device", "dtype", "quantization", "offload", "steps", "seed"} <= keys
+
+    calls: list[dict] = []
+
+    class _FakeVideoModel:
+        model_name = "fake-video"
+
+        def generate(self, prompt, *, height, width, num_frames, seed, steps, guidance_scale, negative_prompt):
+            calls.append(
+                {
+                    "prompt": prompt,
+                    "height": height,
+                    "width": width,
+                    "num_frames": num_frames,
+                    "seed": seed,
+                    "steps": steps,
+                    "guidance_scale": guidance_scale,
+                    "negative_prompt": negative_prompt,
+                }
+            )
+            return [Image.new("RGB", (width, height), (index * 30 % 256, 40, 90)) for index in range(num_frames)]
+
+    monkeypatch.setattr(backend, "_create_local_model", lambda task, cfg: _FakeVideoModel())
+    response = client.post(
+        "/api/tasks/video/load",
+        json={"mode": "local", "config": {"model_path": "D:/fake", "device": "cpu"}},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["model_name"] == "fake-video"
+
+    response = client.post(
+        "/api/video",
+        json={
+            "prompt": "a cat",
+            "size": "64x32",
+            "num_frames": 5,
+            "seed": 7,
+            "steps": 2,
+            "guidance_scale": 5.0,
+            "negative_prompt": "blurry",
+        },
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert calls[-1] == {
+        "prompt": "a cat",
+        "height": 32,
+        "width": 64,
+        "num_frames": 5,
+        "seed": 7,
+        "steps": 2,
+        "guidance_scale": 5.0,
+        "negative_prompt": "blurry",
+    }
+    assert payload["num_frames"] == 5 and payload["width"] == 64 and payload["height"] == 32
+    assert payload["fps"] == 24 and payload["elapsed"] >= 0
+
+    video = client.get(payload["video_url"])
+    assert video.status_code == 200 and video.headers["content-type"] == "video/mp4"
+    assert video.content[4:8] == b"ftyp"
+    sheet = client.get(payload["contact_sheet_url"])
+    assert sheet.status_code == 200 and sheet.headers["content-type"] == "image/png"
+    archive = client.get(payload["frames_zip_url"])
+    assert archive.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as zf:
+        assert sorted(zf.namelist()) == [f"frame_{index:03d}.png" for index in range(5)]
+        frame = Image.open(io.BytesIO(zf.read("frame_000.png")))
+        assert frame.size == (64, 32) and frame.mode == "RGB"
+
+    # Validation errors are readable 400s.
+    assert client.post("/api/video", json={"prompt": "  "}).status_code == 400
+    assert client.post("/api/video", json={"prompt": "x", "size": "100x100"}).status_code == 400
+    assert client.post("/api/video", json={"prompt": "x", "size": "64x32", "num_frames": 0}).status_code == 400
+
+    # local_video rejects empty prompts directly too.
+    slot = backend.ModelManager().slots["video"]
+    slot.model = _FakeVideoModel()
+    with pytest.raises(ValueError):
+        local_video(
+            slot, prompt="  ", size="64x32", num_frames=5, seed=None, steps=None,
+            guidance_scale=None, negative_prompt=None,
+        )
+
+    # Remote proxy: JSON protocol with base64 mp4 + contact sheet.
+    mp4_b64 = base64.b64encode(video.content).decode("ascii")
+    sheet_b64 = base64.b64encode(sheet.content).decode("ascii")
+    sent: list[tuple[str, dict]] = []
+
+    class _FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {
+                "data": [
+                    {
+                        "b64_json": mp4_b64,
+                        "contact_sheet": sheet_b64,
+                        "num_frames": 5,
+                        "width": 64,
+                        "height": 32,
+                        "fps": 24,
+                    }
+                ]
+            }
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json):
+            sent.append((url, json))
+            return _FakeResponse()
+
+    import gui.backend as backend_module
+
+    monkeypatch.setattr(backend_module.httpx, "AsyncClient", _FakeClient)
+    result = asyncio.run(
+        remote_video(
+            "http://127.0.0.1:8786",
+            prompt="a cat",
+            size="64x32",
+            num_frames=5,
+            seed=7,
+            steps=2,
+            guidance_scale=5.0,
+            negative_prompt="blurry",
+        )
+    )
+    assert sent[-1][0] == "http://127.0.0.1:8786/v1/videos/generations"
+    assert sent[-1][1]["size"] == "64x32" and sent[-1][1]["response_format"] == "json"
+    assert sent[-1][1]["steps"] == 2 and sent[-1][1]["seed"] == 7
+    assert sent[-1][1]["guidance_scale"] == 5.0 and sent[-1][1]["negative_prompt"] == "blurry"
+    assert result["frames_zip_url"] is None
+    assert result["num_frames"] == 5 and result["width"] == 64 and result["height"] == 32
+    assert client.get(result["video_url"]).status_code == 200
+    assert client.get(result["contact_sheet_url"]).status_code == 200

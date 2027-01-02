@@ -34,6 +34,7 @@ from gui.backend import (
     TASK_SPECS,
     TASK_SPECS_BY_ID,
     TTS_TASKS,
+    VIDEO_JOB_ROOT,
     ModelManager,
     ServiceError,
     _wav_duration,
@@ -42,11 +43,13 @@ from gui.backend import (
     local_pi05,
     local_transcribe,
     local_tts,
+    local_video,
     remote_image,
     remote_ocr,
     remote_pi05,
     remote_transcribe,
     remote_tts,
+    remote_video,
     remote_voices,
     stream_chat_local,
     stream_chat_remote,
@@ -98,6 +101,16 @@ class ImageRequest(BaseModel):
     steps: int | None = None
 
 
+class VideoRequest(BaseModel):
+    prompt: str
+    size: str = "1280x704"
+    num_frames: int = 81
+    steps: int | None = None
+    seed: int | None = None
+    guidance_scale: float | None = None
+    negative_prompt: str | None = None
+
+
 class Pi05Request(BaseModel):
     prompt: str
     state: list[float] = Field(default_factory=lambda: [0.0] * 8)
@@ -122,6 +135,8 @@ def create_gui_app(manager: ModelManager | None = None) -> FastAPI:
     app.state.manager = mgr
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    os.makedirs(VIDEO_JOB_ROOT, exist_ok=True)
+    app.mount("/api/video/jobs", StaticFiles(directory=VIDEO_JOB_ROOT), name="video_jobs")
 
     @app.get("/")
     def index() -> FileResponse:
@@ -421,6 +436,29 @@ def create_gui_app(manager: ModelManager | None = None) -> FastAPI:
         except Exception as exc:
             raise _http_error(exc) from exc
         return {"images": images, "elapsed": round(time.perf_counter() - started, 3)}
+
+    # ------------------------------------------------------------------ video
+    @app.post("/api/video")
+    async def video(request: VideoRequest) -> dict[str, Any]:
+        started = time.perf_counter()
+        kwargs = dict(
+            prompt=request.prompt,
+            size=request.size,
+            num_frames=request.num_frames,
+            seed=request.seed,
+            steps=request.steps,
+            guidance_scale=request.guidance_scale,
+            negative_prompt=request.negative_prompt,
+        )
+        try:
+            kind, slot = mgr.route("video")
+            if kind == "local":
+                result = await asyncio.to_thread(local_video, slot, **kwargs)
+            else:
+                result = await remote_video(slot.base_url, **kwargs)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+        return {**result, "elapsed": round(time.perf_counter() - started, 3)}
 
     # ------------------------------------------------------------------ pi0.5
     @app.post("/api/pi05/infer")
